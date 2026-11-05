@@ -27,6 +27,22 @@ from pilgrim.models import FeedbackRecord
 
 store = PilgrimStore()
 
+# CORS 白名单：默认只放行本机页面（含任意端口），远程来源需显式 --allow-origin。
+# 审计项：原来无条件发 Access-Control-Allow-Origin: *，任何网页都能读本机数据。
+ALLOW_ORIGINS: list[str] = []
+
+
+def cors_origin(origin: str | None) -> str | None:
+    """返回允许回显的 Origin；不在白名单就返回 None（不发 CORS 头）。"""
+    if not origin:
+        return None
+    if origin in ALLOW_ORIGINS:
+        return origin
+    host = (urlparse(origin).hostname or "").lower()
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        return origin
+    return None
+
 
 # ═══════════════════════════════════════════════════════
 #  HTTP Request Handler
@@ -234,7 +250,10 @@ th,td{{text-align:left;padding:8px 12px;border-bottom:1px solid #e0e0e0}}
     def _json_response(self, code, body):
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        allowed = cors_origin(self.headers.get("Origin"))
+        if allowed:
+            self.send_header("Access-Control-Allow-Origin", allowed)
+            self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(body if isinstance(body, bytes) else body.encode())
 
@@ -249,13 +268,21 @@ def main():
     parser = argparse.ArgumentParser(description="Pilgrim Intel MCP + Feedback Server")
     parser.add_argument("--port", type=int, default=9876, help="Server port (default 9876)")
     parser.add_argument("--db", type=str, default=None, help="SQLite database path")
+    parser.add_argument("--host", type=str, default="127.0.0.1",
+                        help="Bind address (default 127.0.0.1; 用 0.0.0.0 对外暴露时请自行加鉴权/反代)")
+    parser.add_argument("--allow-origin", action="append", default=[],
+                        metavar="ORIGIN", help="额外的 CORS 允许来源，可重复，如 https://example.com")
     args = parser.parse_args()
 
     global store
     store = PilgrimStore(args.db)
+    ALLOW_ORIGINS.extend(args.allow_origin)
 
-    server = HTTPServer(("0.0.0.0", args.port), PilgrimHandler)
-    print(f"🕊️  Pilgrim Intel server running on http://localhost:{args.port}")
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print(f"⚠️  绑定到 {args.host}：服务本身无鉴权，请确认已由反向代理/防火墙限制访问。")
+
+    server = HTTPServer((args.host, args.port), PilgrimHandler)
+    print(f"🕊️  Pilgrim Intel server running on http://{args.host}:{args.port}")
     print(f"   MCP:  POST http://localhost:{args.port}/mcp")
     print(f"   统计: http://localhost:{args.port}/stats")
     try:

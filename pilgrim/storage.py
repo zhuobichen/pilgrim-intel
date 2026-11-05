@@ -97,7 +97,7 @@ class PilgrimStore:
         fp = item.fingerprint()
         extra = item.extra or {}
         try:
-            self.conn.execute(
+            cur = self.conn.execute(
                 """INSERT OR IGNORE INTO content
                    (fingerprint, title, url, source, feed_id, heat, summary,
                     published_at, fetched_at, extra_json)
@@ -107,7 +107,9 @@ class PilgrimStore:
                  __import__('json').dumps(extra, ensure_ascii=False))
             )
             self.conn.commit()
-            return self.conn.total_changes > 0
+            # 审计项：total_changes 是连接累计值，重复插入也会 >0。
+            # 单条插入看游标 rowcount 才能反映"这一条到底插没插进去"。
+            return cur.rowcount > 0
         except Exception:
             return False
 
@@ -118,7 +120,7 @@ class PilgrimStore:
         for item in items:
             fp = item.fingerprint()
             try:
-                self.conn.execute(
+                cur = self.conn.execute(
                     """INSERT OR IGNORE INTO content
                        (fingerprint, title, url, source, feed_id, heat, summary,
                         published_at, fetched_at, extra_json)
@@ -127,7 +129,7 @@ class PilgrimStore:
                      item.heat, item.summary, item.published_at, item.fetched_at,
                      _json.dumps(item.extra or {}, ensure_ascii=False))
                 )
-                if self.conn.total_changes > 0:
+                if cur.rowcount > 0:      # 同上：只认这一条的影响行数
                     count += 1
             except Exception:
                 continue
