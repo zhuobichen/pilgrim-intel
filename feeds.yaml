@@ -109,6 +109,7 @@ feeds:
       {{CONTEXT}}
     sources:
       - {id: yystv, name: 游研社, type: rss, url: "https://www.yystv.cn/rss/feed"}
+      - {id: xiaoheihe, name: 小黑盒, type: xiaoheihe, url: "https://api.xiaoheihe.cn/bbs/web/home"}
       - {id: gcores, name: 机核, type: rss, url: "https://www.gcores.com/rss"}
       - {id: eurogamer, name: Eurogamer, type: rss, url: "https://www.eurogamer.net/feed"}
       - {id: pcgamer, name: PCGamer, type: rss, url: "https://www.pcgamer.com/rss/"}

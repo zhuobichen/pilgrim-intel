@@ -825,6 +825,56 @@ class FeedRunner:
             self.log(f"Toutiao: {type(e).__name__}")
         return items[:20]
 
+    async def _fetch_xiaoheihe(self, src) -> List[ContentItem]:
+        """小黑盒游戏社区首页资讯流（app 端接口，无需登录）。
+
+        来源：原 GameHub 仓库的 xiaoheihe_client，接口 2026-12-04 实测仍可用。
+        抓的是当天玩家社区在聊的帖子和资讯，比媒体 RSS 更早反映口碑动向。
+        """
+        items = []
+        try:
+            headers = {
+                "User-Agent": ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+                               "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 "
+                               "xiaoheihe/5.0.0"),
+                "Accept": "application/json, text/plain, */*",
+                "Referer": "https://www.xiaoheihe.cn/",
+            }
+            async with httpx.AsyncClient(timeout=15, follow_redirects=True,
+                                         headers=headers) as c:
+                r = await c.get(src.url)
+                if r.status_code != 200:
+                    self.log(f"小黑盒: HTTP {r.status_code}")
+                    return items
+                data = r.json()
+            links = ((data.get("result") or {}).get("links")) or []
+            for it in links:
+                title = (it.get("title") or "").strip()
+                if not title:
+                    continue
+                lid = it.get("linkid")
+                topic = ((it.get("topic") or {}).get("name") or "").strip()
+                ts = it.get("timestamp")
+                published = None
+                if isinstance(ts, (int, float)) and ts > 0:
+                    try:
+                        published = datetime.fromtimestamp(ts).isoformat()
+                    except Exception:
+                        pass
+                clicks = it.get("click") or 0
+                comments = it.get("comment_num") or 0
+                items.append(ContentItem(
+                    title=title,
+                    url=f"https://www.xiaoheihe.cn/app/bbs/post/{lid}",
+                    source=src.name, feed_id=self.feed.id,
+                    heat=f"{clicks} 浏览 · {comments} 评论",
+                    summary=f"相关游戏：{topic}" if topic else "",
+                    published_at=published,
+                ))
+        except Exception as e:
+            self.log(f"小黑盒: {type(e).__name__} {e}")
+        return items[:30]
+
     async def _fetch_bilibili(self, src) -> List[ContentItem]:
         items = []
         try:
@@ -861,6 +911,8 @@ class FeedRunner:
             return await self._fetch_toutiao(src)
         elif pid == "bilibili":
             return await self._fetch_bilibili(src)
+        elif pid == "xiaoheihe":
+            return await self._fetch_xiaoheihe(src)
         elif src.type == "rss":
             return await self._fetch_rss(src)
         elif src.type == "html":
