@@ -1243,7 +1243,7 @@ def _escape_html(text: str) -> str:
 
 
 def _inline_md(text: str) -> str:
-    """行内标记：`code` / **粗体** / *斜体* / [文字](链接)。
+    """行内标记：`code` / **粗体** / *斜体* / ==高亮== / <u>下划线</u> / [文字](链接)。
 
     输入已经过 _escape_html，所以这里只会遇到 &amp; &lt; &gt; 这些转义后的形态，
     可以安全地拼标签。
@@ -1253,6 +1253,10 @@ def _inline_md(text: str) -> str:
     text = _re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
     # 单个星号是斜体：粗体已经先被替换掉，剩下的 *xxx* 就是斜体
     text = _re.sub(r"\*([^*\n]+?)\*", r"<em>\1</em>", text)
+    # 高亮：==文字== → <mark>，用于关键数字 / 结论句
+    text = _re.sub(r"==([^=\n]+?)==", r'<mark class="hl">\1</mark>', text)
+    # 下划线：模型常直接写 <u>…</u>（已被转义），放行这一对标签
+    text = text.replace("&lt;u&gt;", "<u>").replace("&lt;/u&gt;", "</u>")
     # Markdown 链接
     text = _re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", r'<a href="\2">\1</a>', text)
     return text
@@ -1973,6 +1977,11 @@ main{max-width:1040px;margin:0 auto;padding:0 32px 72px}
 .digest li{margin:0 0 20px}
 .digest li::marker{color:var(--accent);font-family:var(--serif);font-weight:600}
 .digest strong{color:var(--ink);font-weight:600}
+/* 高亮：不用荧光笔底色，改成纸面上的淡赭色下划带，和奶油纸底同族 */
+.digest mark.hl{background:linear-gradient(180deg,transparent 62%,#F0D2BE 62%);
+                color:#8C4A2F;padding:0 2px;font-weight:500}
+/* 下划线：细线贴字，比 text-decoration 在客户端更稳 */
+.digest u{text-decoration:none;border-bottom:1.5px solid #D9A183;padding-bottom:1px}
 .digest .lbl{display:inline-block;padding-top:7px;font-family:var(--sans);font-size:11.5px;
              font-weight:600;letter-spacing:.12em;color:var(--accent);margin-right:4px}
 .digest em{font-style:italic;color:var(--ink-soft)}
@@ -2029,6 +2038,36 @@ __BODY__
 </body></html>"""
 
 
+def _auto_mark_numbers(html_text: str, max_per_block: int = 2) -> str:
+    """给没有人工标记的段落自动加高亮：把关键数字（百分比 / 金额 / 规模）标出来。
+
+    模型不一定听话（同一天跑两次，可能一个板块全标、另一个一处不标），
+    所以加这层兜底：每段最多标 2 处，已有 <mark> 的段落跳过，避免叠着标。
+    只认「带单位的数字」，年份、版本号、纯序号不动。
+    """
+    import re as _re
+    if not html_text:
+        return html_text
+    num = _re.compile(r'\d+(?:\.\d+)?\s*(?:%|％|万亿|亿|万元?|美元|吨|万人|倍)')
+    block = _re.compile(r'(<(p|li)\b[^>]*>)(.*?)(</\2>)', _re.S)
+
+    def repl(m):
+        open_tag, tag, inner, close_tag = m.group(1), m.group(2), m.group(3), m.group(4)
+        if '<mark' in inner:
+            return m.group(0)
+        seen = [0]
+
+        def sub(mm):
+            if seen[0] >= max_per_block:
+                return mm.group(0)
+            seen[0] += 1
+            return f'<mark class="hl">{mm.group(0)}</mark>'
+
+        return open_tag + num.sub(sub, inner) + close_tag
+
+    return block.sub(repl, html_text)
+
+
 def build_warm_editorial_html(feed_results) -> str:
     """暖色出版物版式（Anthropic / Penguin 式）的独立 HTML。
 
@@ -2061,6 +2100,7 @@ def build_warm_editorial_html(feed_results) -> str:
                                         f'<br><span class="lbl">{label}</span>{sep}')
                 digest = digest.replace(f'>{label}{sep}',
                                         f'><span class="lbl">{label}</span>{sep}')
+        digest = _auto_mark_numbers(digest)
         boards.append(f"""
 <section class="board">
   <div class="side">
