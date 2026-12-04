@@ -1121,9 +1121,15 @@ class FeedRunner:
         if self.ai and self.feed.prompt_template:
             self.log("AI digest generating...")
             ai_report = self.generate_digest(digest_target)
+            ai_report = _fix_digest_date(ai_report)
             ai_report = _split_inline_fields(ai_report)   # 兜底：拆开挤在一行的字段
-            # 生成后机器核对：把对不上出处的文号/数字显式标出来
-            ai_report = _verify_digest(ai_report, digest_target)
+            # 模型爱把一条新闻拆成「核心事件：…」「关键背景：…」，日报读起来像表格。
+            # 这里压成一段连贯的话（前端不再显示分点标签）。
+            ai_report = _flatten_labelled_paragraphs(ai_report)
+            # 机器核对（文号/数字找不到出处）不再写进正文，只记日志备查
+            checked = _verify_digest(ai_report, digest_target)
+            if checked != ai_report:
+                self.log("核对提示已生成（未写入正文）")
         else:
             ai_report = self._fallback_digest(digest_target)
 
@@ -1236,9 +1242,53 @@ def _escape_html(text: str) -> str:
                 .replace(">", "&gt;"))
 
 
+def _inline_md(text: str) -> str:
+    """行内标记：`code` / **粗体** / *斜体* / [文字](链接)。
+
+    输入已经过 _escape_html，所以这里只会遇到 &amp; &lt; &gt; 这些转义后的形态，
+    可以安全地拼标签。
+    """
+    import re as _re
+    text = _re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
+    text = _re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
+    # 单个星号是斜体：粗体已经先被替换掉，剩下的 *xxx* 就是斜体
+    text = _re.sub(r"\*([^*\n]+?)\*", r"<em>\1</em>", text)
+    # Markdown 链接
+    text = _re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", r'<a href="\2">\1</a>', text)
+    return text
+
+
+_TBL_TH = ("border:1px solid #d8e0ea;background:#f1f5f9;padding:7px 10px;"
+           "text-align:left;font-weight:700;color:#0f172a;font-size:13.5px")
+_TBL_TD = ("border:1px solid #d8e0ea;padding:7px 10px;text-align:left;"
+           "vertical-align:top;line-height:1.7;font-size:13.5px")
+
+
+def _split_row(line: str) -> list:
+    """把 `| a | b | c |` 切成 ['a','b','c']。"""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [c.strip() for c in s.split("|")]
+
+
+def _is_table_sep(line: str) -> bool:
+    """判断是不是表格的对齐分隔行：|---|---|:--:|"""
+    import re as _re
+    s = line.strip()
+    if not s.startswith("|") and "|" not in s:
+        return False
+    cells = _split_row(s)
+    return bool(cells) and all(_re.fullmatch(r":?-{2,}:?", c) for c in cells)
+
+
 def _markdown_to_html(md: str) -> str:
-    """极简 Markdown → HTML 转换（标题/粗体/列表/段落）。
-    仅为展示用，不引入外部依赖。
+    """Markdown → HTML（标题/粗体/斜体/代码/列表/引用/分隔线/**表格**）。
+
+    表格是后加的：模型经常用 Markdown 表格列「新游动态」这类清单，
+    原来的极简渲染器不认表格，整段 `| a | b |` 会原样漏到邮件里。
     """
     if not md:
         return ""
@@ -1247,6 +1297,7 @@ def _markdown_to_html(md: str) -> str:
     out = []
     in_ul = False
     in_ol = False
+    ol_count = 0   # 有序列表项计数器（见下方有序列表分支）
 
     def close_lists():
         nonlocal in_ul, in_ol
@@ -1255,30 +1306,80 @@ def _markdown_to_html(md: str) -> str:
         if in_ol:
             out.append("</ol>"); in_ol = False
 
-    for raw in lines:
-        line = raw.rstrip()
-        if not line.strip():
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i].rstrip()
+
+        # ---- 表格：当前行以 | 开头，且下一行是分隔行 ----
+        if line.strip().startswith("|") and i + 1 < n and _is_table_sep(lines[i + 1]):
             close_lists()
+            header = _split_row(line)
+            body_start = i + 2
+            rows = []
+            j = body_start
+            while j < n and lines[j].strip().startswith("|"):
+                rows.append(_split_row(lines[j]))
+                j += 1
+
+            th = "".join(f'<th style="{_TBL_TH}">{_inline_md(c)}</th>' for c in header)
+            trs = []
+            for r in rows:
+                # 补齐/截断到表头列数，避免脏数据把表格撑歪
+                r = (r + [""] * len(header))[:len(header)]
+                tds = "".join(f'<td style="{_TBL_TD}">{_inline_md(c)}</td>' for c in r)
+                trs.append(f"<tr>{tds}</tr>")
+            out.append(
+                '<div style="overflow-x:auto;margin:12px 0">'
+                '<table class="digest-table" style="width:100%;border-collapse:collapse;'
+                'font-size:13.5px;margin:0">'
+                f'<thead><tr>{th}</tr></thead><tbody>{"".join(trs)}</tbody>'
+                "</table></div>"
+            )
+            i = j
             continue
+
+        if not line.strip():
+            # 空行不一定中断列表：模型常在「1. xxx」「2. xxx」之间插空行，
+            # 若这里 close_lists，每个 <ol> 都会从 1 重新开始（截图里全是 1. 的原因）。
+            # 向前看：若下一个非空行仍是同类列表项，就保持列表打开，只跳过空行。
+            j = i + 1
+            while j < n and not lines[j].strip():
+                j += 1
+            nxt = lines[j].rstrip() if j < n else ""
+            ol_next = bool(_re.match(r"^\s*\d+[.、)]\s+", nxt))
+            ul_next = bool(_re.match(r"^\s*[-*•]\s+", nxt))
+            if (in_ol and ol_next) or (in_ul and ul_next):
+                i += 1
+                continue
+            close_lists()
+            i += 1
+            continue
+
         # 分隔线
         if _re.match(r"^-{3,}\s*$", line):
             close_lists()
             out.append('<hr class="digest-hr">')
+            i += 1
             continue
+
         # 引用块（金句）——注意 _escape_html 已把 > 转义成 &gt;
         m = _re.match(r"^&gt;\s?(.*)$", line)
         if m:
             close_lists()
-            inline = _re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", m.group(1))
-            out.append(f'<blockquote class="digest-quote">{inline}</blockquote>')
+            out.append(f'<blockquote class="digest-quote">{_inline_md(m.group(1))}</blockquote>')
+            i += 1
             continue
+
         # 标题
         m = _re.match(r"^(#{1,6})\s+(.*)$", line)
         if m:
             close_lists()
             level = min(len(m.group(1)), 4) + 2  # h3-h6，避免与页面主标题冲突
-            out.append(f"<h{level} class='digest-h'>{m.group(2)}</h{level}>")
+            out.append(f"<h{level} class='digest-h'>{_inline_md(m.group(2))}</h{level}>")
+            i += 1
             continue
+
         # 有序列表
         m = _re.match(r"^\s*(\d+)[.、)]\s+(.*)$", line)
         if m:
@@ -1286,10 +1387,25 @@ def _markdown_to_html(md: str) -> str:
                 out.append("</ul>"); in_ul = False
             if not in_ol:
                 out.append("<ol>"); in_ol = True
-            # 列表项也要做行内粗体转换，否则 **加粗** 会原样露出星号
-            _li = _re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", m.group(2))
-            out.append(f"<li>{_li}</li>")
+                ol_count = 0
+            num_in_md = int(m.group(1))
+            # 源文本自带序号（1./2./3.）时用 value 保留它，避免浏览器/邮箱
+            # 把每段空行隔开的列表重新从 1 编号。纯 1. 开头（Markdown 常见写法）
+            # 则继续用自然递增计数。
+            if num_in_md > 1 or ol_count == 0:
+                ol_count = num_in_md
+            else:
+                ol_count += 1
+            item = m.group(2)
+            # Qwen 常写成 "1. **标题**"，去掉包裹的 ** 后标题直接跟在序号后，
+            # 避免渲染成「序号 + 空行 + 加粗标题」的割裂版式。
+            bold = _re.fullmatch(r"\*\*(.+?)\*\*\s*", item)
+            if bold:
+                item = bold.group(1)
+            out.append(f'<li value="{ol_count}">{_inline_md(item)}</li>')
+            i += 1
             continue
+
         # 无序列表
         m = _re.match(r"^\s*[-*•]\s+(.*)$", line)
         if m:
@@ -1297,14 +1413,30 @@ def _markdown_to_html(md: str) -> str:
                 out.append("</ol>"); in_ol = False
             if not in_ul:
                 out.append("<ul>"); in_ul = True
-            _li = _re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", m.group(1))
-            out.append(f"<li>{_li}</li>")
+            out.append(f"<li>{_inline_md(m.group(1))}</li>")
+            i += 1
             continue
+
+        # 缩进续行合并进上一个列表项：Qwen 常把一条新闻写成
+        #   "1. **标题**  \n   核心事件：…\n   关键背景：…\n   各方反应：…"
+        # 若不合并，这些缩进行会被当成普通段落、每遇一次就关闭 <ol>，
+        # 导致列表被切碎、每段序号从 1 重排（11-27 那封的毛病）。
+        if (in_ol or in_ul) and _re.match(r"^\s{2,}\S", line):
+            extra = line.strip()
+            if _re.match(r"^[-*•]\s+", extra):
+                extra = "· " + _re.sub(r"^[-*•]\s+", "", extra)
+            for k in range(len(out) - 1, -1, -1):
+                if out[k].startswith("<li"):
+                    out[k] = out[k].replace("</li>", f"<br>{_inline_md(extra)}</li>")
+                    break
+            i += 1
+            continue
+
         # 普通段落
         close_lists()
-        # 行内粗体 **text**
-        inline = _re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", line)
-        out.append(f"<p>{inline}</p>")
+        out.append(f"<p>{_inline_md(line)}</p>")
+        i += 1
+
     close_lists()
     html = "\n".join(out)
     # 白名单放行折叠标签：<details>/<summary> 会被 _escape_html 转义掉，
@@ -1380,6 +1512,100 @@ def _split_inline_fields(text: str) -> str:
         else:
             out.append(line)
     return "\n".join(out)
+
+
+def _fix_digest_date(report: str) -> str:
+    """把日报标题里写错的「（2025年4月5日）」改成当天日期。
+
+    模型经常把知识截止日期写进标题（比如今天 12 月 4 日却写 2025 年 4 月 5 日），
+    正文里引用的历史日期不能动，所以只处理第一行标题里的括号日期。
+    """
+    import re as _re
+    if not report:
+        return report
+    now = datetime.now()
+    lines = report.split("\n")
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            continue
+        if line.lstrip().startswith("#"):
+            lines[idx] = _re.sub(
+                r"[（(]\s*\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*[）)]",
+                f"（{now:%Y年%m月%d日}）", line, count=1)
+        break   # 只看第一个非空行（标题行）
+    return "\n".join(lines)
+
+
+def _flatten_labelled_paragraphs(report: str) -> str:
+    """把「核心事件：」「关键背景：」这类行首标签删掉，让一条新闻读起来是一段话。
+
+    模型输出常见形态：
+        1. **标题**
+           核心事件：……
+           关键背景：……
+           各方反应：……
+    这种结构在邮件里像一张表。去掉标签和换行后变成：
+        1. **标题** ……（连贯叙述）
+    只处理行首（可带缩进和 * / ** 包裹）的标签，正文里偶尔出现的同名词不动。
+    """
+    import re as _re
+    if not report:
+        return report
+    labels = '|'.join(_re.escape(l) for l in _LABEL_COLORS)
+    # 装饰符（✅ ⚠️ 之类）常和标签一起出现在行首，一并吃掉
+    deco = r'(?:[✅⚠️💡📌🔥][ \t]*)?'
+    # 「换行 + 缩进 + 装饰符 + 可选 *／** + 标签 + 冒号 + 空白」→ 一个空格：
+    # 换行必须一起吃掉，否则渲染器会把每一行当成独立段落，一条新闻又碎成 3 段。
+    pat = _re.compile(
+        rf'[ \t]*\n[ \t]*{deco}(?:\*\*?|\*)?(?:{labels})(?:\*\*?|\*)?[ \t]*[：:∶][ \t]*')
+    report = pat.sub(' ', report)
+    # 引用行（> ...）里的标签：保留引用符，只去掉标签本身
+    pat_q = _re.compile(
+        rf'(\n[ \t]*(?:&gt;|>)[ \t]*){deco}(?:\*\*?|\*)?(?:{labels})(?:\*\*?|\*)?[ \t]*[：:∶][ \t]*')
+    report = pat_q.sub(r'\1', report)
+    # 行首（列表项内第一句）就带标签的情况
+    pat2 = _re.compile(
+        rf'(?m)^[ \t]*(?:&gt;|>)?[ \t]*(?:\*\*?|\*)?(?:{labels})(?:\*\*?|\*)?[ \t]*[：:∶][ \t]*')
+    report = pat2.sub('', report)
+    # 清掉只剩装饰符的空引用行（如 `> ✅` / `> ⚠️`），这些是标签被摘掉后留下的壳
+    report = _re.sub(r'(?m)^[ \t]*(?:&gt;|>)[ \t]*[✅⚠️🔥💡📌]?[ \t]*\n', '', report)
+    # 清理因替换产生的多余空格
+    report = _re.sub(r'[ \t]{2,}', ' ', report)
+    # 中文标点后的空格去掉，读起来才是连续的一段
+    report = _re.sub(r'([。！？；：])[ \t]+(?=[\u4e00-\u9fff])', r'\1', report)
+    # 小节标题里常被抄进来的「（10条核心事件深度解析）」这类要求说明，去掉
+    cleaned = []
+    for line in report.split('\n'):
+        if line.lstrip().startswith('##'):
+            line = _re.sub(r'[（(][^）)]*\d+\s*条[^）)]*[）)]', '', line)
+        cleaned.append(line)
+    return '\n'.join(cleaned)
+
+
+def _strip_verify_notice(report: str) -> str:
+    """删掉历次运行留在正文里的「机器核对」尾注。
+
+    早期版本会把核对结果追加进日报并存库，现在只写日志，但历史数据里还留着，
+    重渲染时必须先剥掉，否则会跟着再发一次。
+    """
+    if not report or '机器核对' not in report:
+        return report
+    lines = report.split('\n')
+    out, skipping = [], False
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith('>') and '机器核对' in s:
+            # 连同前面刚加的分隔线一起收回
+            while out and out[-1].strip() in ('', '---'):
+                out.pop()
+            skipping = True
+            continue
+        if skipping:
+            if s.startswith('>') or s == '':
+                continue
+            skipping = False
+        out.append(ln)
+    return '\n'.join(out).rstrip()
 
 
 def _verify_digest(report: str, items: List[ContentItem]) -> str:
@@ -1599,59 +1825,396 @@ def save_consolidated_html_file(html: str) -> str:
     return str(path)
 
 
-def _build_email_body(feed_results) -> str:
-    """移动端优先的邮件 HTML — 只展示 AI 日报主体，不列信源条目，内容优先。"""
-    today = datetime.now().strftime('%Y-%m-%d %A')
+_WEEKDAY_CN = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+
+# 正文里高频出现的「小标题：」前缀，加粗并分色，让每条新闻的结构一眼可分辨
+_LABEL_COLORS = {
+    '核心事件': '#4338ca', '核心事实': '#4338ca', '关键背景': '#0891b2',
+    '各方反应': '#b45309', '影响分析': '#0891b2', '为什么重要': '#b45309',
+    '趋势': '#7c3aed', '风险': '#dc2626',
+}
+
+# 这些是「分点骨架」标签，压平成一段话时要整体去掉；趋势/风险太常用，不在此列
+_FLATTEN_LABELS = ('核心事件', '关键背景', '各方反应', '核心事实', '影响分析', '为什么重要')
+
+
+def _style_digest_for_email(html_text: str, accent: str) -> str:
+    """给 _markdown_to_html 的输出补邮件内联样式。
+
+    QQ 邮箱会剥掉 <style>，所以样式全部写成 style 属性；这里只做标签级的
+    替换，不改内容，也不影响浏览器版（那版仍走 <style> 块）。
+    """
+    import re as _re
+    h = html_text
+
+    # 一级标题（# → h3）在邮件里是「这篇日报的标题」，压成居中小标题，
+    # 避免和上方板块头抢层级。
+    h = h.replace("<h3 class='digest-h'>",
+                  '<h3 style="font-size:13px;font-weight:700;color:#94a3b8;letter-spacing:2px;'
+                  'margin:2px 0 4px;text-align:center;text-transform:uppercase">')
+    # 二级标题（## → h4）是小节标题：左侧色条 + 加粗
+    h = h.replace("<h4 class='digest-h'>",
+                  f'<h4 style="font-size:16px;font-weight:800;color:#0f172a;'
+                  f'margin:24px 0 10px;padding-left:10px;border-left:4px solid {accent};'
+                  f'line-height:1.45">')
+    # 三级标题（### → h5）是条目内小标题
+    h = h.replace("<h5 class='digest-h'>",
+                  '<h5 style="font-size:14.5px;font-weight:700;color:#334155;'
+                  'margin:16px 0 8px;line-height:1.6">')
+    h = h.replace("<h6 class='digest-h'>",
+                  '<h6 style="font-size:14px;font-weight:700;color:#475569;'
+                  'margin:14px 0 6px;line-height:1.6">')
+
+    # 列表
+    h = h.replace('<ol>', '<ol style="margin:14px 0 6px;padding-left:0;'
+                           'list-style:none;color:#3f4a5a;font-size:14.5px">')
+    h = h.replace('<ul>', '<ul style="margin:12px 0 6px;padding-left:20px;'
+                           'color:#3f4a5a;font-size:14.5px">')
+    # 有序项：手绘序号（浏览器/邮箱对 ::marker 支持不一，自己画最稳），
+    # 序号用板块主色 + 800 字重，一眼能定位条目边界。
+    def _ord_li(m):
+        n = m.group(1)
+        return (f'<li style="margin:0 0 18px;line-height:1.85;list-style:none;'
+                f'padding-left:24px;text-indent:-24px">'
+                f'<span style="display:inline-block;width:24px;text-indent:0;'
+                f'color:{accent};font-weight:800;font-size:15px">{n}.</span>')
+    h = _re.sub(r'<li value="(\d+)">', _ord_li, h)
+    h = h.replace('<li>', '<li style="margin:0 0 14px;line-height:1.85">')
+
+    # 段落：行高放宽，段间距拉开，颜色略浅于标题，形成阅读节奏
+    h = h.replace('<p>', '<p style="margin:10px 0;line-height:1.88;color:#3f4a5a;font-size:14.5px">')
+
+    # 引用块（金句 / 说明）
+    h = h.replace('<blockquote class="digest-quote">',
+                  '<blockquote style="margin:14px 0;padding:12px 16px;background:#f8fafc;'
+                  'border-left:4px solid #cbd5e1;border-radius:0 10px 10px 0;'
+                  'color:#475569;font-size:13.5px;line-height:1.8">')
+
+    # 分隔线
+    h = h.replace('<hr class="digest-hr">',
+                  '<hr style="border:0;border-top:1px solid #e8edf3;margin:24px 0">')
+
+    # 行内标记
+    # 先剥掉前缀上的强调标签：模型常写 *核心事件* / **关键背景**，
+    # 渲染后是 <em>核心事件</em>，会和下面按语义着色打架（一个前缀出现两种颜色）。
+    for label in _LABEL_COLORS:
+        h = h.replace(f'<strong>{label}</strong>', label)
+        h = h.replace(f'<em>{label}</em>', label)
+    h = h.replace('<strong>', '<strong style="color:#0f172a;font-weight:700">')
+    h = h.replace('<code>', '<code style="background:#f1f5f9;padding:1px 5px;'
+                            'border-radius:4px;font-size:13px;color:#be185d">')
+
+    # 「核心事件:」「关键背景:」这类前缀加粗分色，并在前面留出段间距，
+    # 让每条的「事件 / 背景 / 反应」三层结构一眼可辨，而不是糊成三行。
+    # 注意两点：① 模型会混用全角「：」和半角「:」，两种都要认；
+    # ② 必须先处理 <br>{label} 再处理 >{label}，否则替换会吃掉 <br> 的尖括号。
+    for label, color in _LABEL_COLORS.items():
+        chip = f'<b style="color:{color};font-weight:700;letter-spacing:.2px">{label}</b>'
+        for sep in ('：', ':', '∶'):
+            h = h.replace(
+                f'<br>{label}{sep}',
+                f'<br><span style="display:block;height:7px"></span>{chip}{sep}')
+            h = h.replace(f'>{label}{sep}', f'>{chip}{sep}')
+
+    # 邮件客户端不会给 <style> 里的 * { box-sizing } 生效，padding 会额外撑宽，
+    # 窄屏上就会把卡片右侧顶出视口。这里统一给带 padding 的原生加 border-box。
+    h = _re.sub(r'style="(?!box-sizing)([^"]*\bpadding\b[^"]*)"',
+                r'style="box-sizing:border-box;\1"', h)
+    return h
+
+
+_WARM_CSS = """
+:root{
+  --paper:#F4EEE4; --paper-card:#FBF7F0; --ink:#1A1714; --ink-soft:#3A352E;
+  --ink-mute:#8A8175; --accent:#CC785C; --accent-soft:#D97757; --rule:#E2D8C8;
+  --serif:"Source Han Serif SC","Noto Serif CJK SC","Songti SC",SimSun,Georgia,serif;
+  --sans:"Inter",-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);
+     -webkit-font-smoothing:antialiased;line-height:1.7}
+.masthead{max-width:1040px;margin:0 auto;padding:26px 32px 0}
+.topbar{display:flex;justify-content:space-between;align-items:baseline;
+        gap:16px;font-size:11.5px;letter-spacing:.16em;text-transform:uppercase;
+        color:var(--ink-mute);border-bottom:1px solid var(--rule);padding-bottom:12px}
+.topbar b{color:var(--accent);font-weight:600;letter-spacing:.16em}
+.hero{padding:44px 0 34px;border-bottom:1px solid var(--rule)}
+.hero h1{margin:0;font-family:var(--serif);font-size:54px;line-height:1.08;
+         font-weight:600;letter-spacing:-.01em}
+.hero h1 em{font-style:normal;color:var(--accent)}
+.hero .lede{margin:18px 0 0;max-width:640px;font-size:16px;color:var(--ink-soft);line-height:1.85}
+.hero .stats{margin:14px 0 0;font-size:12.5px;color:var(--ink-mute);letter-spacing:.04em}
+.hero .stats span{margin-right:18px}
+main{max-width:1040px;margin:0 auto;padding:0 32px 72px}
+.board{display:grid;grid-template-columns:212px minmax(0,1fr);gap:52px;
+       padding:46px 0;border-bottom:1px solid var(--rule)}
+.board:last-of-type{border-bottom:0}
+.side{position:relative}
+.num{font-family:var(--serif);font-size:58px;line-height:1;color:var(--accent);
+     font-weight:600;letter-spacing:-.02em}
+.board-title{font-family:var(--serif);font-size:23px;font-weight:600;margin:10px 0 0;line-height:1.35}
+.meta{margin-top:18px;font-size:12px;color:var(--ink-mute);line-height:2}
+.meta div{border-top:1px solid var(--rule);padding-top:7px;margin-top:7px;
+          display:flex;justify-content:space-between;gap:10px}
+.meta div:first-child{border-top:0;margin-top:0;padding-top:0}
+.meta span:last-child{color:var(--ink-soft);font-variant-numeric:tabular-nums}
+.digest{min-width:0}
+.digest h3{font-family:var(--sans);font-size:11.5px;font-weight:600;letter-spacing:.18em;
+           text-transform:uppercase;color:var(--accent);margin:0 0 6px}
+.digest h4{font-family:var(--serif);font-size:27px;font-weight:600;line-height:1.35;
+           color:var(--ink);margin:34px 0 14px;padding:0}
+.digest h4:first-child{margin-top:0}
+.digest h5{font-family:var(--serif);font-size:18.5px;font-weight:600;line-height:1.5;
+           color:var(--ink);margin:26px 0 8px}
+.digest h6{font-family:var(--sans);font-size:14px;font-weight:700;color:var(--ink-soft);
+           margin:20px 0 6px}
+.digest p{font-size:16.5px;line-height:1.92;color:var(--ink-soft);margin:14px 0}
+.digest ol,.digest ul{margin:16px 0;padding-left:26px;font-size:16.5px;line-height:1.92;color:var(--ink-soft)}
+.digest li{margin:0 0 20px}
+.digest li::marker{color:var(--accent);font-family:var(--serif);font-weight:600}
+.digest strong{color:var(--ink);font-weight:600}
+.digest .lbl{display:inline-block;padding-top:7px;font-family:var(--sans);font-size:11.5px;
+             font-weight:600;letter-spacing:.12em;color:var(--accent);margin-right:4px}
+.digest em{font-style:italic;color:var(--ink-soft)}
+.digest code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;
+             background:#EFE7DA;padding:1px 6px;border-radius:4px;color:#8C4A2F}
+.digest blockquote{margin:22px 0;padding:4px 0 4px 22px;border-left:2px solid var(--accent);
+                   font-family:var(--serif);font-size:17px;font-style:italic;
+                   color:#8C4A2F;line-height:1.85}
+.digest hr{border:0;border-top:1px solid var(--rule);margin:34px 0}
+.digest table{width:100%;border-collapse:collapse;margin:18px 0;font-size:14.5px}
+.digest th,.digest td{border-bottom:1px solid var(--rule);padding:10px 12px;text-align:left;
+                      vertical-align:top}
+.digest th{font-family:var(--sans);font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;
+           color:var(--ink-mute);font-weight:600;border-bottom:1.5px solid var(--ink-mute)}
+.foot{max-width:1040px;margin:0 auto;padding:26px 32px 60px;border-top:1px solid var(--rule);
+      font-size:11.5px;color:var(--ink-mute);letter-spacing:.04em;display:flex;
+      justify-content:space-between;gap:20px;flex-wrap:wrap}
+@media(max-width:820px){
+  .masthead,main,.foot{padding-left:20px;padding-right:20px}
+  .hero h1{font-size:38px}
+  .board{grid-template-columns:1fr;gap:18px;padding:34px 0}
+  .num{font-size:42px}
+  .meta{display:none}
+  .digest h4{font-size:22px}
+  .digest p,.digest ol,.digest ul{font-size:16px}
+}
+"""
+
+_WARM_TEMPLATE = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pilgrim Intel · __DATE__</title>
+<style>__CSS__</style>
+</head><body>
+<div class="masthead">
+  <div class="topbar">
+    <span><b>Pilgrim Intel</b> · 每日简报</span>
+    <span>__DATE_CN__</span>
+    <span>No.__ISSUE__</span>
+  </div>
+  <div class="hero">
+    <h1>Pilgrim <em>Intel</em></h1>
+    <p class="lede">今日从 __N_SOURCES__ 个信源抓取 __TOTAL__ 条，经 AI 摘要整理为 __N_BOARDS__ 个板块。以下为全文。</p>
+    <div class="stats"><span>__TOTAL__ 条收录</span><span>__N_BOARDS__ 个板块</span><span>生成于 __TIME__</span></div>
+  </div>
+</div>
+<main>
+__BODY__
+</main>
+<div class="foot">
+  <span>Pilgrim Intel · 自动聚合自公开信源</span>
+  <span>内容由 AI 摘要 · 仅供个人参阅</span>
+</div>
+</body></html>"""
+
+
+def build_warm_editorial_html(feed_results) -> str:
+    """暖色出版物版式（Anthropic / Penguin 式）的独立 HTML。
+
+    专供浏览器打开／作为邮件附件：奶油纸底 + 赤陶橙 + 衬线标题，
+    书籍式单栏阅读流，左侧板块编号栏在窄屏折叠。
+    """
+    now = datetime.now()
     total = sum(len(items) for _, items, _ in feed_results)
+    sources = set()
+    for _, items, _ in feed_results:
+        sources.update(getattr(i, 'source', '') for i in items)
+
+    boards = []
+    for idx, (feed, items, ai_report) in enumerate(feed_results, 1):
+        meta = _FEED_TAB_META.get(feed.id, _DEFAULT_TAB_META)
+        from collections import Counter
+        src_rows = ''.join(
+            f'<div><span>{_escape_html(s)}</span><span>{c}</span></div>'
+            for s, c in Counter(getattr(i, 'source', '') for i in items).most_common(6))
+        digest = _markdown_to_html(_strip_verify_notice(ai_report)) or \
+            '<p style="color:#8A8175">今日无摘要</p>'
+        # 「核心事件:」「关键背景:」这类前缀统一标成小号橙色标签，
+        # 和正文拉开层次——暖色版只有一个 accent 色，靠字号/字距区分，不铺彩色。
+        for label in _LABEL_COLORS:
+            digest = digest.replace(f'<strong>{label}</strong>', label)
+            digest = digest.replace(f'<em>{label}</em>', label)
+        for label in _LABEL_COLORS:
+            for sep in ('：', ':', '∶'):
+                digest = digest.replace(f'<br>{label}{sep}',
+                                        f'<br><span class="lbl">{label}</span>{sep}')
+                digest = digest.replace(f'>{label}{sep}',
+                                        f'><span class="lbl">{label}</span>{sep}')
+        boards.append(f"""
+<section class="board">
+  <div class="side">
+    <div class="num">{idx:02d}</div>
+    <h2 class="board-title">{meta['icon']} {_escape_html(feed.name)}</h2>
+    <div class="meta">{src_rows}</div>
+  </div>
+  <div class="digest">{digest}</div>
+</section>""")
+
+    return (_WARM_TEMPLATE
+            .replace('__CSS__', _WARM_CSS)
+            .replace('__BODY__', "\n".join(boards))
+            .replace('__DATE__', f'{now:%Y-%m-%d}')
+            .replace('__DATE_CN__', f'{now:%Y-%m-%d} {_WEEKDAY_CN[now.weekday()]}')
+            .replace('__ISSUE__', f'{now:%d%m}')
+            .replace('__TOTAL__', str(total))
+            .replace('__N_BOARDS__', str(len(feed_results)))
+            .replace('__N_SOURCES__', str(len(sources)))
+            .replace('__TIME__', f'{now:%H:%M}'))
+
+
+def _build_email_body(feed_results) -> str:
+    """移动端优先的邮件 HTML — 只展示 AI 日报主体，不列信源条目，内容优先。
+
+    版式要点：深色刊头 + 每个板块一张卡片（左色条标题区 + 正文），
+    正文全部内联样式（QQ 邮箱不支持 <style>），条目之间留白足够。
+    """
+    now = datetime.now()
+    today_cn = f"{now:%Y-%m-%d} {_WEEKDAY_CN[now.weekday()]}"
+    total = sum(len(items) for _, items, _ in feed_results)
+
     sections = []
     for feed, items, ai_report in feed_results:
         meta = _FEED_TAB_META.get(feed.id, _DEFAULT_TAB_META)
-        digest = _markdown_to_html(ai_report)
-        # 统计信源分布（紧凑一行）
+        accent = meta['color']
+        digest = _style_digest_for_email(_markdown_to_html(ai_report), accent)
         from collections import Counter
         src_counts = Counter(item.source for item in items)
-        top_srcs = ', '.join(f'{s}({c})' for s, c in src_counts.most_common(5))
+        # 信源分布拆成小胶囊，比一串逗号更好扫
+        src_chips = ''.join(
+            f'<span style="display:inline-block;background:#f1f5f9;color:#64748b;'
+            f'font-size:10.5px;padding:2px 7px;border-radius:9px;margin:3px 4px 0 0">'
+            f'{_escape_html(s)} {c}</span>'
+            for s, c in src_counts.most_common(5))
         sections.append(f"""
-<div style="margin:0 0 24px;background:#fff;border-radius:12px;padding:16px 18px;box-shadow:0 2px 6px rgba(0,0,0,.05)">
-  <div style="border-left:4px solid {meta['color']};padding-left:10px;margin-bottom:10px">
-    <div style="font-size:17px;font-weight:700;color:{meta['color']}">{meta['icon']} {_escape_html(feed.name)}</div>
-    <div style="font-size:11px;color:#999">收录 {len(items)} 条 · {top_srcs}</div>
+<div style="box-sizing:border-box;margin:0 0 18px;background:#fff;border-radius:16px;padding:0;
+     overflow:hidden;box-shadow:0 1px 3px rgba(15,23,42,.05),0 10px 26px -18px rgba(15,23,42,.25)">
+  <div style="box-sizing:border-box;padding:16px 20px 12px;border-left:5px solid {accent};background:#fcfdff">
+    <div style="font-size:17px;font-weight:800;color:{accent};line-height:1.35">
+      {meta['icon']} {_escape_html(feed.name)}
+    </div>
+    <div style="margin-top:6px">{src_chips}</div>
   </div>
-  <div style="font-size:14px;color:#333;line-height:1.75">{digest or '<p style="color:#999">暂无摘要</p>'}</div>
+  <div style="box-sizing:border-box;padding:4px 20px 20px;word-wrap:break-word;overflow-wrap:break-word">
+    {digest or '<p style="color:#94a3b8;font-size:14px">暂无摘要</p>'}
+  </div>
 </div>""")
+
+    # 刊头：深色底 + 细分割线 + 日期胶囊
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pilgrim Intel / {today}</title></head>
-<body style="margin:0;padding:12px;background:#f0f2f5;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif">
-<div style="max-width:640px;margin:0 auto">
-  <div style="background:linear-gradient(135deg,#4338ca,#7c3aed);border-radius:14px;padding:20px 18px;color:#fff;text-align:center;margin-bottom:16px">
-    <div style="font-size:20px;font-weight:800">Pilgrim Intel</div>
-    <div style="font-size:12px;opacity:.8;margin-top:4px">{today} · {total} 条资讯 · {len(feed_results)} 板块</div>
+<title>Pilgrim Intel / {now:%Y-%m-%d}</title></head>
+<body style="box-sizing:border-box;margin:0;padding:14px 10px;background:#eef1f6;
+      font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;
+      -webkit-font-smoothing:antialiased">
+<div style="box-sizing:border-box;max-width:660px;margin:0 auto">
+  <div style="box-sizing:border-box;background:#0f172a;border-radius:18px;padding:24px 22px 22px;color:#fff">
+    <div style="font-size:10.5px;letter-spacing:3px;color:#8b9bb4;font-weight:700">DAILY BRIEF</div>
+    <div style="font-size:26px;font-weight:800;letter-spacing:.5px;margin-top:8px;line-height:1.15">
+      Pilgrim <span style="color:#a78bfa">Intel</span>
+    </div>
+    <div style="height:3px;width:44px;background:#7c3aed;border-radius:2px;margin:14px 0 12px"></div>
+    <div style="font-size:12.5px;color:#cbd5e1">
+      {today_cn} · 收录 {total} 条 · {len(feed_results)} 个板块
+    </div>
   </div>
+  <div style="height:14px"></div>
   {"".join(sections)}
-  <div style="text-align:center;color:#bbb;font-size:10px;padding:16px">自动生成 · 仅供个人参阅</div>
+  <div style="text-align:center;color:#a0aec0;font-size:10.5px;padding:10px 0 18px;line-height:1.7">
+    Pilgrim Intel · 自动聚合自公开信源<br>内容由 AI 摘要，仅供个人参阅
+  </div>
+</div></body></html>"""
+
+
+def _build_mail_note(feed_results) -> str:
+    """邮件正文：只做导览 + 指向附件，正式排版全在附件 HTML 里。
+
+    邮件客户端对 CSS 支持有限，正文再讲究也会被剥掉，所以正文保持朴素，
+    把版式交给浏览器（附件双击即开）。
+    """
+    now = datetime.now()
+    total = sum(len(items) for _, items, _ in feed_results)
+    rows = ''.join(
+        f'<tr><td style="padding:9px 0;border-bottom:1px solid #E2D8C8;font-size:14px;color:#3A352E">'
+        f'{_FEED_TAB_META.get(f.id, _DEFAULT_TAB_META)["icon"]} {_escape_html(f.name)}</td>'
+        f'<td style="padding:9px 0;border-bottom:1px solid #E2D8C8;font-size:13px;'
+        f'color:#8A8175;text-align:right">{len(items)} 条</td></tr>'
+        for f, items, _ in feed_results)
+    return f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;background:#F4EEE4;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif">
+<div style="max-width:600px;margin:0 auto;padding:32px 26px 40px;color:#1A1714">
+  <div style="font-size:11px;letter-spacing:.18em;color:#CC785C;font-weight:600">PILGRIM INTEL · 每日简报</div>
+  <div style="font-family:Georgia,'Songti SC',serif;font-size:30px;font-weight:600;margin:10px 0 4px">
+    {now:%Y-%m-%d} <span style="color:#8A8175;font-size:20px">{_WEEKDAY_CN[now.weekday()]}</span>
+  </div>
+  <div style="font-size:13px;color:#8A8175;margin-bottom:20px">
+    今日收录 {total} 条，分 {len(feed_results)} 个板块
+  </div>
+  <table style="width:100%;border-collapse:collapse;border-top:1px solid #E2D8C8">{rows}</table>
+  <div style="margin-top:24px;padding:16px 18px;background:#FBF7F0;border-left:2px solid #CC785C;
+              font-size:13.5px;line-height:1.9;color:#3A352E">
+    完整排版见附件 <b>Pilgrim-Intel-{now:%Y-%m-%d}.html</b><br>
+    下载后用浏览器打开，字体、留白、编号都是按出版物排的（邮件客户端会吃掉大半样式，所以正文从简）。
+  </div>
+  <div style="margin-top:26px;font-size:11.5px;color:#8A8175;letter-spacing:.04em">
+    Pilgrim Intel · 自动聚合自公开信源 · 内容由 AI 摘要
+  </div>
 </div></body></html>"""
 
 
 def send_consolidated_email(feed_results, store_logger=None):
-    """发送移动优先的合并邮件（堆叠式，所有面板可见）。"""
+    """发送合并邮件：正文是导览，完整版作为 HTML 附件。"""
     to_addr = os.getenv("EMAIL_TO", "")
     if not to_addr:
         _safe_print("No EMAIL_TO configured")
         return
-    html = _build_email_body(feed_results)
-    subject = f"Pilgrim Intel {datetime.now().strftime('%Y-%m-%d')}"
+    now = datetime.now()
+    note = _build_mail_note(feed_results)
+    full_html = build_warm_editorial_html(feed_results)
+    subject = f"Pilgrim Intel {now:%Y-%m-%d}"
     try:
-        mime = MIMEMultipart("alternative")
+        from email.mime.application import MIMEApplication
+        mime = MIMEMultipart("mixed")
         mime["Subject"] = subject
         mime["From"] = os.getenv("EMAIL_USER", "")
         mime["To"] = to_addr
-        mime.attach(MIMEText(html, "html", "utf-8"))
+
+        alt = MIMEMultipart("alternative")
+        alt.attach(MIMEText(note, "html", "utf-8"))
+        mime.attach(alt)
+
+        part = MIMEApplication(full_html.encode("utf-8"), _subtype="html")
+        part.add_header("Content-Disposition", "attachment",
+                        filename=("utf-8", "", f"Pilgrim-Intel-{now:%Y-%m-%d}.html"))
+        mime.attach(part)
+
         with smtplib.SMTP_SSL(os.getenv("EMAIL_HOST", "smtp.qq.com"),
                               int(os.getenv("EMAIL_PORT", "465"))) as s:
             s.login(os.getenv("EMAIL_USER", ""), os.getenv("EMAIL_PASSWORD", ""))
             s.sendmail(mime["From"], [to_addr], mime.as_string())
-        _safe_print(f"Consolidated email sent to {to_addr}")
+        _safe_print(f"Consolidated email sent to {to_addr} "
+                    f"(正文导览 + 附件 {len(full_html)} 字节)")
     except Exception as e:
         _safe_print(f"Consolidated email failed: {e}")
 
@@ -1717,11 +2280,22 @@ async def run_all_feeds_consolidated(config_path: str = None):
             print("没有可用的 feed，退出。")
         return
 
-    # 构建 + 保存浏览器 HTML 文件（含 CSS 标签切换）
-    browser_html = build_consolidated_html(feed_results)
+    # 构建 + 保存浏览器 HTML 文件（暖色出版物版式，同时作为邮件附件）
+    browser_html = build_warm_editorial_html(feed_results)
     try:
         html_path = save_consolidated_html_file(browser_html)
         _safe_print(f"HTML saved: {html_path}")
+        # 同时留一份原始 Markdown：版式/渲染改了以后可以直接重渲染，
+        # 不必重新抓取、也不必再花一次 LLM 钱。
+        try:
+            md_path = Path(html_path).with_suffix(".md")
+            md_path.write_text(
+                "\n\n---\n\n".join(f"# {f.name}\n\n{r}" for f, _, r in feed_results),
+                encoding="utf-8",
+            )
+            _safe_print(f"Markdown saved: {md_path}")
+        except Exception as e:
+            _safe_print(f"Markdown save failed: {e}")
     except Exception as e:
         _safe_print(f"HTML save failed: {e}")
 

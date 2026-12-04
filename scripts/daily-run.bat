@@ -1,13 +1,19 @@
 @echo off
-REM Pilgrim Intel â€” Unified Daily Runner
-REM All feeds: abstract-culture / trendradar / gamehub / horizon + shenlun(ç‹¬ç«‹é‚®ä»¶)
-REM Logs: ..\logs\
+REM Pilgrim Intel - Unified Daily Runner
+REM ºÏ²¢ÈÕ±¨£ºabstract-culture / trendradar / gamehub / horizon£¨Ö»·¢Ò»·âÓÊ¼þ£©
+REM ¶ÀÁ¢ÆµµÀ ÉêÂÛ / ¹ãÎ÷ / Ã¿ÈÕÒ»Á·£º2026-11-23 ÆðÔÚ feeds.yaml Àï enabled:false Í£ÓÃ
+REM Logs: ..\logs\all.log
 
 set PYTHONIOENCODING=utf-8
 set PYTHONUTF8=1
 
-REM ç”¨è„šæœ¬è‡ªèº«ä½ç½®å®šä½é¡¹ç›®æ ¹ï¼Œé¿å…æ¢ç›®å½•åŽè·¯å¾„å¤±æ•ˆ
+REM ÓÃ½Å±¾×ÔÉíÎ»ÖÃ¶¨Î»ÏîÄ¿¸ù£¬±ÜÃâ»»Ä¿Â¼ºóÂ·¾¶Ê§Ð§
 cd /d "%~dp0.."
+
+REM DeepSeek key Ö»´æÔÚÓÃ»§»·¾³±äÁ¿Àï£»¼Æ»®ÈÎÎñ»òÂã shell ¼Ì³Ð²»µ½Ê±´ÓÕâÀï²¹
+if "%DEEPSEEK_API_KEY%"=="" (
+  for /f "usebackq delims=" %%v in (`powershell -NoProfile -Command "[Environment]::GetEnvironmentVariable(\'DEEPSEEK_API_KEY\',\'User\')"`) do set "DEEPSEEK_API_KEY=%%v"
+)
 
 echo [%date% %time%] Pilgrim Intel daily run started >> logs\all.log
 python run.py >> logs\all.log 2>&1

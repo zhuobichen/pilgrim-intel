@@ -4,19 +4,26 @@ feeds:
   # ── 🎭 综合日报：国内社会文化 ────────────────────
   - id: abstract-culture
     name: 综合日报
-    llm: {model: deepseek-chat, api_key_env: DEEPSEEK_API_KEY, api_base: "https://api.deepseek.com", temperature: 0.85, max_tokens: 8000}
+    llm: {model: qwen-flash, api_key_env: DASHSCOPE_API_KEY, api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1", temperature: 0.85, max_tokens: 8000}
     push: {email: true, email_to: "${EMAIL_TO}"}
     schedule: "daily 14:00"
     enabled: true
     prompt_template: |
       你是国内社会文化观察家。根据以下 {{COUNT}} 条中文互联网热点，撰写一份有深度的中文日报。只基于提供的内容进行分析，不要编造。
 
-      🔥 今日焦点（至少 10 条：每条含核心事件+关键背景+各方反应，编号罗列）
+      🔥 今日焦点（至少 10 条，编号罗列。**每条写成一整段连贯的文字**，120-220 字，把发生了什么、背景、各方反应揉在一段里讲清楚）
       📊 趋势洞察（从今日热点提炼2-3个社会/文化趋势，分析驱动力和走向）
       🎭 互联网现象（社交媒体热议、亚文化现象、网友态度，轻松解读但不失洞察）
       🧠 AI 分析总结（100-150字：今日核心信号是什么？最值得关注的长期趋势是什么？）
 
       格式 Markdown，板块间用 --- 分隔。每板块至少 300 字。至少 10 条新闻。
+
+      语言要求：全文只用中文。英文标题、英文原文、英文机构名、英文术语一律翻译成中文
+      （确需保留原名的专有名词可在括号里附英文，但正文不要出现整句英文）。
+      取舍要求：只保留与本节主题直接相关的内容。与主题无关、只是蹭关键词、或信息量不足
+      的条目一律剔除，不要为了凑条数硬塞；宁可少几条，也不要塞无关内容。
+
+      排版要求：每条新闻写成**一整段连贯的文字**，不要分点，不要用「核心事件：」「关键背景：」「影响分析：」「各方反应：」这类冒号小标题。
 
       {{CONTEXT}}
     sources:
@@ -31,19 +38,26 @@ feeds:
   # ── 🌍 新闻速报：国际政经 ────────────────────────
   - id: trendradar
     name: 新闻速报
-    llm: {model: deepseek-chat, api_key_env: DEEPSEEK_API_KEY, api_base: "https://api.deepseek.com", temperature: 0.5, max_tokens: 6000}
+    llm: {model: qwen-flash, api_key_env: DASHSCOPE_API_KEY, api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1", temperature: 0.5, max_tokens: 6000}
     push: {email: true, email_to: "${EMAIL_TO}"}
     schedule: "daily 14:00"
     enabled: true
     prompt_template: |
       你是资深国际新闻编辑。根据以下 {{COUNT}} 条来自全球主流媒体的当日新闻，写一份严肃专业的国际新闻简报。只基于提供的内容，不要编造。
 
-      📰 头条聚焦（至少 10 条深度解读：核心事实+影响分析+关键背景，编号罗列）
+      📰 头条聚焦（至少 10 条，编号罗列。**每条写成一整段连贯的文字**，150-250 字，事实、背景、影响顺着讲下来）
       🌐 全球速览（按亚太/欧洲/美洲/中东分区，各至少 2-3 条要闻，侧重国际关系与外交动向）
       💹 财经市场（重要经济数据、市场异动、企业重大动态，说明影响）
       🧠 AI 分析总结（100-150字：全球局势的核心信号？未来72小时最值得关注的风险/机会？）
 
       格式 Markdown，板块间用 --- 分隔。至少 10 条新闻。
+
+      语言要求：全文只用中文。英文标题、英文原文、英文机构名、英文术语一律翻译成中文
+      （确需保留原名的专有名词可在括号里附英文，但正文不要出现整句英文）。
+      取舍要求：只保留与本节主题直接相关的内容。与主题无关、只是蹭关键词、或信息量不足
+      的条目一律剔除，不要为了凑条数硬塞；宁可少几条，也不要塞无关内容。
+
+      排版要求：每条新闻写成**一整段连贯的文字**，不要分点，不要用「核心事件：」「关键背景：」「影响分析：」「各方反应：」这类冒号小标题。
 
       {{CONTEXT}}
     sources:
@@ -61,20 +75,27 @@ feeds:
   # ── 🎮 游戏日报：全球游戏 ────────────────────────
   - id: gamehub
     name: 游戏日报
-    llm: {model: deepseek-chat, api_key_env: DEEPSEEK_API_KEY, api_base: "https://api.deepseek.com", temperature: 0.6, max_tokens: 6000}
+    llm: {model: qwen-flash, api_key_env: DASHSCOPE_API_KEY, api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1", temperature: 0.6, max_tokens: 6000}
     push: {email: true, email_to: "${EMAIL_TO}"}
     schedule: "daily 14:00"
     enabled: true
     prompt_template: |
       你是资深游戏编辑。根据以下 {{COUNT}} 条全球游戏资讯，写一份充实的日报。只基于提供的内容。
 
-      🔥 重磅新闻（新作/收购/重大更新，含分析和影响，至少 3 条）
-      🎮 新游动态（类型/平台/发售日/亮点/期待值分析，至少 5 条）
-      📰 行业新闻（公司动态+市场数据+法规，引用数据，至少 5 条）
-      🎙️ 评测观点（多方角度呈现，避免一面倒，至少 3 条）
+      🔥 重磅新闻（新作/收购/重大更新，至少 3 条，每条一段连贯文字，含分析）
+      🎮 新游动态（类型/平台/发售日/亮点，至少 5 条，每条一段连贯文字）
+      📰 行业新闻（公司动态/市场数据/法规，至少 5 条，每条一段连贯文字，引用数据）
+      🎙️ 评测观点（多方角度，避免一面倒，至少 3 条，每条一段连贯文字）
       🧠 AI 分析总结（80-120字：今日游戏圈核心信号？什么趋势值得关注？）
 
       格式 Markdown。总计至少 10 条新闻。
+
+      语言要求：全文只用中文。英文标题、英文原文、英文机构名、英文术语一律翻译成中文
+      （确需保留原名的专有名词可在括号里附英文，但正文不要出现整句英文）。
+      取舍要求：只保留与本节主题直接相关的内容。与主题无关、只是蹭关键词、或信息量不足
+      的条目一律剔除，不要为了凑条数硬塞；宁可少几条，也不要塞无关内容。
+
+      排版要求：每条新闻写成**一整段连贯的文字**，不要分点，不要用「核心事件：」「关键背景：」「影响分析：」「各方反应：」这类冒号小标题。
 
       {{CONTEXT}}
     sources:
@@ -97,22 +118,29 @@ feeds:
   # ── 💻 科技日报：全球科技学术 ────────────────────
   - id: horizon
     name: 科技日报
-    llm: {model: deepseek-chat, api_key_env: DEEPSEEK_API_KEY, api_base: "https://api.deepseek.com", temperature: 0.3, max_tokens: 8000}
+    llm: {model: qwen-flash, api_key_env: DASHSCOPE_API_KEY, api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1", temperature: 0.3, max_tokens: 8000}
     push: {email: true, email_to: "${EMAIL_TO}"}
     schedule: "daily 14:00"
     enabled: true
     prompt_template: |
-      你是资深技术编辑。根据以下 {{COUNT}} 条全球科技新闻，撰写全面深入的中英双语技术日报。只基于提供的内容。
+      你是资深技术编辑。根据以下 {{COUNT}} 条全球科技新闻，撰写一份中文技术日报。只基于提供的内容。
 
-      🤖 AI/ML（模型发布+技术突破+行业应用+监管，至少 5 条，含中英双语摘要）
-      💻 开源开发（重要库/框架/工具更新，至少 3 条，解释技术要点）
-      🏢 科技产业（公司动态+融资+战略变化，至少 3 条，说明业务影响）
-      🔬 学术前沿（重要论文/研究突破，至少 2 条，解释创新点+潜在应用）
+      🤖 AI/ML（模型发布/技术突破/行业应用/监管，至少 5 条，每条一段中文）
+      💻 开源开发（重要库/框架/工具更新，至少 3 条，每条一段连贯文字，解释技术要点）
+      🏢 科技产业（公司动态/融资/战略变化，至少 3 条，每条一段连贯文字，说明业务影响）
+      🔬 学术前沿（重要论文/研究突破，至少 2 条，每条一段连贯文字，解释创新点与潜在应用）
       📡 产品硬件（新设备/新功能，至少 2 条）
       📊 趋势数据（行业报告+数据洞察，至少 2 条）
       🧠 AI 分析总结（120-180字：今日科技圈核心信号？最值得关注的长期趋势？对开发者的影响？）
 
-      每条新闻含中英双语摘要（CN first, EN one-line）。板块间 --- 分隔。总计至少 10 条。
+      板块间用 --- 分隔。总计至少 10 条。
+
+      语言要求：全文只用中文。英文标题、英文原文、英文机构名、英文术语一律翻译成中文
+      （确需保留原名的专有名词可在括号里附英文，但正文不要出现整句英文）。
+      取舍要求：只保留与本节主题直接相关的内容。与主题无关、只是蹭关键词、或信息量不足
+      的条目一律剔除，不要为了凑条数硬塞；宁可少几条，也不要塞无关内容。
+
+      排版要求：每条新闻写成**一整段连贯的文字**，不要分点，不要用「核心事件：」「关键背景：」「影响分析：」「各方反应：」这类冒号小标题。
 
       {{CONTEXT}}
     sources:
@@ -139,13 +167,13 @@ feeds:
   # standalone=true：单独发一封邮件，不并入上面的合并日报。
   - id: shenlun
     name: 申论时政素材
-    llm: {model: deepseek-chat, api_key_env: DEEPSEEK_API_KEY, api_base: "https://api.deepseek.com", temperature: 0.4, max_tokens: 32000}
+    llm: {model: qwen-flash, api_key_env: DASHSCOPE_API_KEY, api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1", temperature: 0.4, max_tokens: 32000}
     push: {email: true, standalone: true, email_to: "${EMAIL_TO}"}
     # 正文增强：只对标记了 extra.article 的源抓正文，每源最多 6 篇、每篇留 900 字。
     # 列表页只给标题，正文才是「具体政策举措 / 评论原句」的来源。
     enrich: {article: true, per_source: 8, max_articles: 250, max_chars: 1000, concurrency: 12}
     schedule: "daily 14:00"
-    enabled: true
+    enabled: false   # 2026-11-23 用户要求停发独立邮件，只留合并日报
     prompt_template: |
       你是公务员考试申论辅导专家。根据以下 {{COUNT}} 条来自中国官方媒体与政府网站的当日内容（含正文摘录），整理一份申论时政素材日报。
 
@@ -211,6 +239,13 @@ feeds:
 
       板块之间用 --- 分隔。
 
+      语言要求：全文只用中文。英文标题、英文原文、英文机构名、英文术语一律翻译成中文
+      （确需保留原名的专有名词可在括号里附英文，但正文不要出现整句英文）。
+      取舍要求：只保留与本节主题直接相关的内容。与主题无关、只是蹭关键词、或信息量不足
+      的条目一律剔除，不要为了凑条数硬塞；宁可少几条，也不要塞无关内容。
+
+      排版要求：每条新闻写成**一整段连贯的文字**，不要分点，不要用「核心事件：」「关键背景：」「影响分析：」「各方反应：」这类冒号小标题。
+
       {{CONTEXT}}
     sources:
       # ── 机器可读（RSS，实测在更新）──
@@ -266,11 +301,11 @@ feeds:
   # ── 🌏 广西申论素材：省考向（单独一封邮件）────────────────
   - id: guangxi
     name: 广西申论素材
-    llm: {model: deepseek-chat, api_key_env: DEEPSEEK_API_KEY, api_base: "https://api.deepseek.com", temperature: 0.4, max_tokens: 16000}
+    llm: {model: qwen-flash, api_key_env: DASHSCOPE_API_KEY, api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1", temperature: 0.4, max_tokens: 16000}
     push: {email: true, standalone: true, email_to: "${EMAIL_TO}"}
     enrich: {article: true, per_source: 6, max_articles: 60, max_chars: 1000, concurrency: 8}
     schedule: "daily 14:00"
-    enabled: true
+    enabled: false   # 2026-11-23 停发（同上）
     prompt_template: |
       你是广西公务员考试（区考）申论辅导专家。根据以下 {{COUNT}} 条广西本地时政内容，整理一份**广西区考申论素材日报**。只基于所给内容，不要编造。
 
@@ -309,6 +344,13 @@ feeds:
 
       板块之间用 --- 分隔。
 
+      语言要求：全文只用中文。英文标题、英文原文、英文机构名、英文术语一律翻译成中文
+      （确需保留原名的专有名词可在括号里附英文，但正文不要出现整句英文）。
+      取舍要求：只保留与本节主题直接相关的内容。与主题无关、只是蹭关键词、或信息量不足
+      的条目一律剔除，不要为了凑条数硬塞；宁可少几条，也不要塞无关内容。
+
+      排版要求：每条新闻写成**一整段连贯的文字**，不要分点，不要用「核心事件：」「关键背景：」「影响分析：」「各方反应：」这类冒号小标题。
+
       {{CONTEXT}}
     sources:
       - {id: gxzf_gxyw, name: 广西区政府·广西要闻, type: html, url: "http://www.gxzf.gov.cn/gxyw/", extra: {item: "ul.more-list li a", base: "http://www.gxzf.gov.cn/gxyw/", limit: 20, article: true}}
@@ -320,11 +362,11 @@ feeds:
   # ── 📝 每日一练：机构当天发的题目（单独一封邮件）────────
   - id: tiku
     name: 每日一练
-    llm: {model: deepseek-chat, api_key_env: DEEPSEEK_API_KEY, api_base: "https://api.deepseek.com", temperature: 0.3, max_tokens: 16000}
+    llm: {model: qwen-flash, api_key_env: DASHSCOPE_API_KEY, api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1", temperature: 0.3, max_tokens: 16000}
     push: {email: true, standalone: true, email_to: "${EMAIL_TO}"}
     enrich: {article: true, per_source: 6, max_articles: 14, max_chars: 2500, concurrency: 6}
     schedule: "daily 14:00"
-    enabled: true
+    enabled: false   # 2026-11-23 停发（同上）
     prompt_template: |
       你是公务员考试辅导老师。下面是抓到的**练习题原文**，请整理成一份**每日一练**。
 
@@ -364,6 +406,13 @@ feeds:
       题目涉及的时政事件，便于顺带复习。
 
       今天没抓到题目就只写「今日无」。
+
+      语言要求：全文只用中文。英文标题、英文原文、英文机构名、英文术语一律翻译成中文
+      （确需保留原名的专有名词可在括号里附英文，但正文不要出现整句英文）。
+      取舍要求：只保留与本节主题直接相关的内容。与主题无关、只是蹭关键词、或信息量不足
+      的条目一律剔除，不要为了凑条数硬塞；宁可少几条，也不要塞无关内容。
+
+      排版要求：每条新闻写成**一整段连贯的文字**，不要分点，不要用「核心事件：」「关键背景：」「影响分析：」「各方反应：」这类冒号小标题。
 
       {{CONTEXT}}
     sources:

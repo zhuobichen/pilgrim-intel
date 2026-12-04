@@ -11,3 +11,6 @@ data/
 dist/
 .vs/
 .DS_Store
+
+# pytest 临时目录
+pytest-of-*
