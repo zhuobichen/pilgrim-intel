@@ -33,9 +33,26 @@ python run.py search "AI 新闻"
 # 查看统计
 python run.py stats
 
+# 按关键词跨平台查游戏社区讨论（小黑盒 / B站 / TapTap / NGA）
+python run.py community "GTA6"
+
 # 启动 MCP + 反馈服务器
 python run.py serve
 ```
+
+### 社区搜索工具
+
+`pilgrim/community.py` 是从已归档的 GameHub 仓库并过来的多平台客户端，裁成无依赖单文件
+（只用 httpx，不依赖 FastAPI / Celery / Postgres）。现状：
+
+| 平台 | 状态 | 说明 |
+|---|---|---|
+| 小黑盒 | ✅ 可用 | 只有首页资讯流，按关键词过滤；未命中时回退成当日热帖 |
+| B站 | ✅ 可用 | 搜索接口无需登录 |
+| TapTap | ❌ 已失效 | 搜索页改纯前端渲染，静态 HTML 无数据 |
+| NGA | ❌ 已失效 | Cloudflare 防护 + 旧接口下线 |
+
+小黑盒同时也作为 gamehub feed 的一个数据源，每天进日报。
 
 ## 🌐 MCP Server
 

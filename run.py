@@ -71,6 +71,17 @@ def cmd_search(args):
     print(f"\n✅ 找到 {len(results)} 条结果")
 
 
+def cmd_community(args):
+    """按关键词跨平台查游戏社区讨论（小黑盒 / B站 / TapTap / NGA）。"""
+    from pilgrim.community import format_report, search_all
+    data = search_all(args.keyword, args.limit)
+    if args.json:
+        import json as _json
+        print(_json.dumps(data, ensure_ascii=False, indent=1))
+    else:
+        print(format_report(args.keyword, data))
+
+
 def cmd_stats(args):
     from pilgrim.storage import PilgrimStore
     store = PilgrimStore(args.db)
@@ -114,6 +125,12 @@ def main():
     p_stats.add_argument("--period", type=str, default="weekly")
     p_stats.add_argument("--db", type=str, help="DB path")
 
+    # community
+    p_comm = sub.add_parser("community", help="按关键词跨平台查游戏社区讨论")
+    p_comm.add_argument("keyword", type=str, help="关键词，如 GTA6")
+    p_comm.add_argument("--limit", "-l", type=int, default=10)
+    p_comm.add_argument("--json", action="store_true", help="输出 JSON")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -127,6 +144,8 @@ def main():
         cmd_search(args)
     elif args.command == "stats":
         cmd_stats(args)
+    elif args.command == "community":
+        cmd_community(args)
 
 
 if __name__ == "__main__":
