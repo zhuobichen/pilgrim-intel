@@ -842,8 +842,16 @@ class FeedRunner:
             }
             async with httpx.AsyncClient(timeout=15, follow_redirects=True,
                                          headers=headers) as c:
-                r = await c.get(src.url)
-                if r.status_code != 200:
+                # 小黑盒对同 IP 短时高频请求会回 503，重试两次、间隔 4 秒即可恢复。
+                # 正常每天只跑一次不会触发，但调试或补跑时容易撞上。
+                for attempt in range(3):
+                    r = await c.get(src.url)
+                    if r.status_code == 200:
+                        break
+                    if r.status_code in (429, 503) and attempt < 2:
+                        self.log(f"小黑盒: {r.status_code}，{4}s 后重试")
+                        await asyncio.sleep(4)
+                        continue
                     self.log(f"小黑盒: HTTP {r.status_code}")
                     return items
                 data = r.json()
