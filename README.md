@@ -77,7 +77,7 @@ python run.py serve
 
 ## 🕐 定时任务
 
-Windows Task Scheduler: `PilgrimIntelDaily` → 每天 18:30 执行 `scripts/daily-run.bat`
+Windows Task Scheduler: `PilgrimIntelDaily` → 每天 23:00 执行 `scripts/daily-run.bat`
 
 ## 📡 覆盖信源
 
