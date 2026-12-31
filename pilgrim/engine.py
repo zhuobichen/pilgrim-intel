@@ -1124,7 +1124,7 @@ class FeedRunner:
     # --- Push ---
 
     def push_email(self, subject: str, html_body: str):
-        to_addr = self.feed.push_email_to or os.getenv("EMAIL_TO", "")
+        to_addr = self.feed.email_recipient()
         if not to_addr:
             self.log("No EMAIL_TO configured, skip email push")
             return
@@ -1136,12 +1136,14 @@ class FeedRunner:
             msg.attach(MIMEText(html_body, "html", "utf-8"))
 
             with smtplib.SMTP_SSL(os.getenv("EMAIL_HOST", "smtp.qq.com"),
-                                  int(os.getenv("EMAIL_PORT", "465"))) as s:
+                                  int(os.getenv("EMAIL_PORT", "465")), timeout=30) as s:
                 s.login(os.getenv("EMAIL_USER", ""), os.getenv("EMAIL_PASSWORD", ""))
                 s.sendmail(msg["From"], [to_addr], msg.as_string())
-            self.log(f"Email sent to {to_addr}")
+            self.log("Email accepted by SMTP")
+            return True
         except Exception as e:
-            self.log(f"Email failed: {e}")
+            self.log(f"Email failed: {type(e).__name__}")
+            return False
 
     # --- Main Run ---
 
@@ -1159,48 +1161,55 @@ class FeedRunner:
 
         run_id = self.store.start_run(self.feed.id)
 
-        # 1. Fetch
-        all_items = await self.fetch_all_sources()
-        self.log(f"Fetched: {len(all_items)} items")
+        all_items, stored, ai_report = [], 0, ""
+        try:
+            # 1. Fetch
+            all_items = await self.fetch_all_sources()
+            self.log(f"Fetched: {len(all_items)} items")
 
-        # 2. Dedup
-        new_items = self.store.filter_new(all_items)
-        self.log(f"New: {len(new_items)} / Total: {len(all_items)}")
+            # 2. Dedup
+            new_items = self.store.filter_new(all_items)
+            self.log(f"New: {len(new_items)} / Total: {len(all_items)}")
 
-        # 3. Store
-        stored = self.store.upsert_many(new_items) if new_items else 0
-        self.log(f"Stored: {stored} items")
+            # 3. Store
+            stored = self.store.upsert_many(new_items) if new_items else 0
+            self.log(f"Stored: {stored} items")
 
-        # 4. AI Digest
-        # 取材用【本次新增】new_items，避免日报里重复出现前几天已发过的内容
-        # （新闻频道的列表页会连续几天挂着同一条）。指纹去重是跨天的，
-        # 所以 new_items 天然就是"没推送过的"。正常每天只跑一次时新增≈当天全部；
-        # 只有同一天重复运行才会显著变少（那是调试场景，不是日常）。
-        digest_target = new_items if new_items else all_items
-        ai_report = ""
-        if self.ai and self.feed.prompt_template:
-            self.log("AI digest generating...")
-            ai_report = self.generate_digest(digest_target)
-            ai_report = _fix_digest_date(ai_report)
-            ai_report = _split_inline_fields(ai_report)   # 兜底：拆开挤在一行的字段
-            # 模型爱把一条新闻拆成「核心事件：…」「关键背景：…」，日报读起来像表格。
-            # 这里压成一段连贯的话（前端不再显示分点标签）。
-            ai_report = _flatten_labelled_paragraphs(ai_report)
-            # 机器核对（文号/数字找不到出处）不再写进正文，只记日志备查
-            checked = _verify_digest(ai_report, digest_target)
-            if checked != ai_report:
-                self.log("核对提示已生成（未写入正文）")
-        else:
-            ai_report = self._fallback_digest(digest_target)
+            # 4. AI Digest
+            # 取材用【本次新增】new_items，避免日报里重复出现前几天已发过的内容
+            # （新闻频道的列表页会连续几天挂着同一条）。指纹去重是跨天的，
+            # 所以 new_items 天然就是"没推送过的"。正常每天只跑一次时新增≈当天全部；
+            # 只有同一天重复运行才会显著变少（那是调试场景，不是日常）。
+            digest_target = new_items if new_items else all_items
+            ai_report = ""
+            if self.ai and self.feed.prompt_template:
+                self.log("AI digest generating...")
+                ai_report = self.generate_digest(digest_target)
+                ai_report = _fix_digest_date(ai_report)
+                ai_report = _split_inline_fields(ai_report)   # 兜底：拆开挤在一行的字段
+                # 模型爱把一条新闻拆成「核心事件：…」「关键背景：…」，日报读起来像表格。
+                # 这里压成一段连贯的话（前端不再显示分点标签）。
+                ai_report = _flatten_labelled_paragraphs(ai_report)
+                # 机器核对（文号/数字找不到出处）不再写进正文，只记日志备查
+                checked = _verify_digest(ai_report, digest_target)
+                if checked != ai_report:
+                    self.log("核对提示已生成（未写入正文）")
+            else:
+                ai_report = self._fallback_digest(digest_target)
 
-        # 5. Push（合并推送模式下跳过单 feed 邮件）
-        if self.feed.push_email and not skip_push:
-            # 底部「今日来源条目」与摘要同源，都只列【今天新增】——
-            # 否则前几天已发过的条目会天天重复出现。仍按来源轮转排序。
-            html = self._build_html_email(
-                ai_report, _balance_by_source(digest_target, len(digest_target)))
-            subject = f"{self.feed.name} {datetime.now().strftime('%Y-%m-%d')}"
-            self.push_email(subject, html)
+            # 5. Push（合并推送模式下跳过单 feed 邮件）
+            if self.feed.push_email and not skip_push:
+                # 底部「今日来源条目」与摘要同源，都只列【今天新增】——
+                # 否则前几天已发过的条目会天天重复出现。仍按来源轮转排序。
+                html = self._build_html_email(
+                    ai_report, _balance_by_source(digest_target, len(digest_target)))
+                subject = f"{self.feed.name} {datetime.now().strftime('%Y-%m-%d')}"
+                if self.push_email(subject, html) is False:
+                    errors.append("SMTP delivery failed")
+        except Exception as exc:
+            self.store.finish_run(run_id, len(all_items), stored, ai_report, errors=type(exc).__name__,
+                                  duration=time.time() - start)
+            raise
 
         # 6. Done
         duration = time.time() - start
@@ -1209,7 +1218,7 @@ class FeedRunner:
                               duration=duration)
         self.log(f"DONE ({duration:.1f}s)")
         return DigestResult(feed_id=self.feed.id, items=all_items, ai_report=ai_report,
-                            errors=errors, duration_seconds=duration)
+                            errors=errors, duration_seconds=duration, digest_items=digest_target, items_new=stored)
 
     def _build_html_email(self, ai_report: str, items: List[ContentItem]) -> str:
         """单 feed 邮件（standalone 频道用它）。版式面向「阅读/摘抄备考资料」：
@@ -2284,16 +2293,21 @@ def _build_mail_note(feed_results) -> str:
 
 
 def send_consolidated_email(feed_results, store_logger=None):
-    """发送合并邮件：正文是导览，完整版作为 HTML 附件。"""
-    to_addr = os.getenv("EMAIL_TO", "")
-    if not to_addr:
-        _safe_print("No EMAIL_TO configured")
-        return
+    """Group before rendering so the body and attachment have the same audience."""
+    groups = {}
+    for row in feed_results:
+        address = row[0].email_recipient()
+        if address:
+            groups.setdefault(address, []).append(row)
+    return sum(_send_recipient_digest(address, rows) for address, rows in groups.items())
+
+
+def _send_recipient_digest(to_addr, feed_results):
     now = datetime.now()
-    note = _build_mail_note(feed_results)
-    full_html = build_warm_editorial_html(feed_results)
     subject = f"Pilgrim Intel {now:%Y-%m-%d}"
     try:
+        note = _build_mail_note(feed_results)
+        full_html = build_warm_editorial_html(feed_results)
         from email.mime.application import MIMEApplication
         mime = MIMEMultipart("mixed")
         mime["Subject"] = subject
@@ -2310,13 +2324,14 @@ def send_consolidated_email(feed_results, store_logger=None):
         mime.attach(part)
 
         with smtplib.SMTP_SSL(os.getenv("EMAIL_HOST", "smtp.qq.com"),
-                              int(os.getenv("EMAIL_PORT", "465"))) as s:
+                              int(os.getenv("EMAIL_PORT", "465")), timeout=30) as s:
             s.login(os.getenv("EMAIL_USER", ""), os.getenv("EMAIL_PASSWORD", ""))
             s.sendmail(mime["From"], [to_addr], mime.as_string())
-        _safe_print(f"Consolidated email sent to {to_addr} "
-                    f"(正文导览 + 附件 {len(full_html)} 字节)")
+        _safe_print(f"Consolidated email accepted by SMTP ({len(feed_results)} feeds)")
+        return 1
     except Exception as e:
-        _safe_print(f"Consolidated email failed: {e}")
+        _safe_print(f"Consolidated email failed: {type(e).__name__}")
+        return 0
 
 
 # --- Batch Runner ---
@@ -2335,14 +2350,14 @@ async def run_all_feeds(config_path: str = None):
 
 
 async def run_all_feeds_consolidated(config_path: str = None):
-    """运行所有 feed（抓取 + AI 摘要），但只发送【一封】合并邮件，
+    """运行所有 feed（抓取 + AI 摘要），按收件人分别发送合并邮件，
     并保存一份带标签页切换的 HTML 文件。
 
     流程：
         1. 逐个 feed 跑 fetch → dedup → store → AI digest（跳过单 feed 邮件）
         2. 收集所有 (feed, items, ai_report)
         3. 构建带标签页的合并 HTML
-        4. 保存 HTML 文件 + 发送单封合并邮件
+        4. 保存本地 HTML 文件，再按投递设置分别渲染邮件
 
     例外：配置了 push.standalone 的 feed（如申论时政素材）不走合并——
     它照常抓取入库，但自己单独发一封邮件，不出现在合并 HTML / 合并邮件里。
@@ -2352,37 +2367,38 @@ async def run_all_feeds_consolidated(config_path: str = None):
 
     feed_results = []
     standalone_ids = []
-    for feed in cfg.enabled_feeds():
-        runner = FeedRunner(feed, store)
-        try:
-            if feed.push_standalone:
-                # 独立频道（如申论时政素材）：自己单独发一封邮件，不并入合并邮件；
-                # 仍照常抓取 + 入库，所以本地检索库里能查到。
-                await runner.run(skip_push=False)
-                standalone_ids.append(feed.id)
-                continue
-            result = await runner.run(skip_push=True)
-            # digest_target 与 run() 内部一致：优先用新增，否则用前 30 条
-            digest_items = result.items if result.items else []
-            feed_results.append((feed, digest_items, result.ai_report))
-        except Exception as e:
-            print(f"ERROR {feed.id}: {e}")
-            if not feed.push_standalone:
-                feed_results.append((feed, [], f"⚠️ 此分类运行失败: {e}"))
-
-    store.close()
+    failed = False
+    try:
+        for feed in cfg.enabled_feeds():
+            try:
+                runner = FeedRunner(feed, store)
+                result = await runner.run(skip_push=not feed.push_standalone)
+                if result.errors:
+                    failed = True
+                if feed.push_standalone:
+                    standalone_ids.append(feed.id)
+                    continue
+                digest_items = result.digest_items if result.digest_items is not None else result.items
+                feed_results.append((feed, digest_items, result.ai_report))
+            except Exception as exc:
+                failed = True
+                print(f"ERROR {feed.id}: {type(exc).__name__}")
+                if not feed.push_standalone:
+                    feed_results.append((feed, [], "⚠️ 此分类运行失败，请检查本地运行记录。"))
+    finally:
+        store.close()
 
     if not feed_results:
         # 只配了独立频道时也属正常：它已经自己发过邮件了
         if standalone_ids:
-            _safe_print(f"仅独立频道运行完成: {', '.join(standalone_ids)}")
+            _safe_print(f"独立频道已处理: {', '.join(standalone_ids)}")
         else:
             print("没有可用的 feed，退出。")
-        return
+        return not failed
 
     # 构建 + 保存浏览器 HTML 文件（暖色出版物版式，同时作为邮件附件）
-    browser_html = build_warm_editorial_html(feed_results)
     try:
+        browser_html = build_warm_editorial_html(feed_results)
         html_path = save_consolidated_html_file(browser_html)
         _safe_print(f"HTML saved: {html_path}")
         # 同时留一份原始 Markdown：版式/渲染改了以后可以直接重渲染，
@@ -2395,12 +2411,13 @@ async def run_all_feeds_consolidated(config_path: str = None):
             )
             _safe_print(f"Markdown saved: {md_path}")
         except Exception as e:
-            _safe_print(f"Markdown save failed: {e}")
+            failed = True
+            _safe_print(f"Markdown save failed: {type(e).__name__}")
     except Exception as e:
-        _safe_print(f"HTML save failed: {e}")
+        failed = True
+        _safe_print(f"HTML save failed: {type(e).__name__}")
 
-    # 发送移动优先邮件（堆叠式，无标签）
-    send_consolidated_email(feed_results)
-
-    tail = f" + 独立频道 {len(standalone_ids)} 封" if standalone_ids else ""
-    _safe_print(f"Consolidated push done (1 email + 1 HTML{tail}).")
+    expected = len({f.email_recipient() for f, _, _ in feed_results} - {""})
+    sent = send_consolidated_email(feed_results)
+    _safe_print(f"合并邮件已交给 SMTP {sent}/{expected} 封，另处理独立频道 {len(standalone_ids)} 个。")
+    return not failed and (not expected or sent == expected)

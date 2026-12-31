@@ -1,4 +1,5 @@
 """SQLite storage with dedup, history, feedback & full-text search."""
+import json
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -94,46 +95,24 @@ class PilgrimStore:
 
     def upsert_content(self, item: ContentItem) -> bool:
         """Insert item if new fingerprint. Returns True if actually inserted."""
-        fp = item.fingerprint()
-        extra = item.extra or {}
-        try:
-            cur = self.conn.execute(
-                """INSERT OR IGNORE INTO content
-                   (fingerprint, title, url, source, feed_id, heat, summary,
-                    published_at, fetched_at, extra_json)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (fp, item.title, item.url, item.source, item.feed_id,
-                 item.heat, item.summary, item.published_at, item.fetched_at,
-                 __import__('json').dumps(extra, ensure_ascii=False))
-            )
-            self.conn.commit()
-            # 审计项：total_changes 是连接累计值，重复插入也会 >0。
-            # 单条插入看游标 rowcount 才能反映"这一条到底插没插进去"。
-            return cur.rowcount > 0
-        except Exception:
-            return False
+        return self.upsert_many([item]) == 1
 
     def upsert_many(self, items: List[ContentItem]) -> int:
-        """Bulk upsert. Returns count of newly inserted."""
-        import json as _json
+        """Ignore duplicate fingerprints only. Roll back a failed batch."""
         count = 0
-        for item in items:
-            fp = item.fingerprint()
-            try:
+        with self.conn:
+            for item in items:
                 cur = self.conn.execute(
-                    """INSERT OR IGNORE INTO content
+                    """INSERT INTO content
                        (fingerprint, title, url, source, feed_id, heat, summary,
                         published_at, fetched_at, extra_json)
-                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                    (fp, item.title, item.url, item.source, item.feed_id,
+                       VALUES (?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(fingerprint) DO NOTHING""",
+                    (item.fingerprint(), item.title, item.url, item.source, item.feed_id,
                      item.heat, item.summary, item.published_at, item.fetched_at,
-                     _json.dumps(item.extra or {}, ensure_ascii=False))
+                     json.dumps(item.extra or {}, ensure_ascii=False))
                 )
-                if cur.rowcount > 0:      # 同上：只认这一条的影响行数
-                    count += 1
-            except Exception:
-                continue
-        self.conn.commit()
+                count += cur.rowcount
         return count
 
     def is_duplicate(self, item: ContentItem) -> bool:
@@ -145,17 +124,20 @@ class PilgrimStore:
         """Return only items whose fingerprints are not already in DB."""
         if not items:
             return []
-        fps = [item.fingerprint() for item in items]
-        placeholders = ','.join(['?'] * len(fps))
+        unique = {}
+        for item in items:
+            unique.setdefault(item.fingerprint(), item)
+        fps = list(unique)
         existing = set()
-        try:
+        # Keep batches within the parameter limit of older SQLite builds.
+        for offset in range(0, len(fps), 500):
+            batch = fps[offset:offset + 500]
+            placeholders = ','.join('?' for _ in batch)
             rows = self.conn.execute(
-                f"SELECT fingerprint FROM content WHERE fingerprint IN ({placeholders})", fps
-            ).fetchall()
-            existing = {r[0] for r in rows}
-        except Exception:
-            pass
-        return [item for item in items if item.fingerprint() not in existing]
+                f"SELECT fingerprint FROM content WHERE fingerprint IN ({placeholders})", batch
+            )
+            existing.update(r[0] for r in rows)
+        return [item for fp, item in unique.items() if fp not in existing]
 
     def search(self, query: str, limit: int = 20, feed_id: str = None,
                since_days: int = 7) -> List[Dict]:
@@ -187,16 +169,17 @@ class PilgrimStore:
         params.append(limit)
         try:
             return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
-        except Exception:
+        except sqlite3.OperationalError:
             # FTS 语法错误（如查询含特殊字符）时也交给 LIKE 兜底
             return []
 
     def _search_like(self, query, limit, feed_id, since_days) -> List[Dict]:
         params = []
         sql = """SELECT c.title, c.url, c.source, c.feed_id, c.summary, c.fetched_at
-                 FROM content c WHERE c.title LIKE ? OR c.summary LIKE ?"""
-        params.append(f"%{query}%")
-        params.append(f"%{query}%")
+                 FROM content c WHERE (c.title LIKE ? ESCAPE '!'
+                 OR c.summary LIKE ? ESCAPE '!')"""
+        literal = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        params.extend([f"%{literal}%"] * 2)
         if feed_id:
             sql += " AND c.feed_id = ?"
             params.append(feed_id)
@@ -206,10 +189,7 @@ class PilgrimStore:
             params.append(since)
         sql += " ORDER BY c.fetched_at DESC LIMIT ?"
         params.append(limit)
-        try:
-            return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
-        except Exception:
-            return []
+        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
 
     def get_recent(self, feed_id: str = None, limit: int = 50) -> List[Dict]:
         sql = "SELECT * FROM content"

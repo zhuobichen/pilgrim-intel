@@ -3,10 +3,10 @@
 
 Usage:
   python run.py                          # run all enabled feeds
-  python run.py --feed abstract-culture  # run single feed
-  python run.py --serve                  # start MCP + feedback server
-  python run.py --search "AI 新闻"       # search stored content
-  python run.py --stats                  # show stats
+  python run.py run --feed abstract-culture  # run single feed
+  python run.py serve                  # start MCP + feedback server
+  python run.py search "AI 新闻"       # search stored content
+  python run.py stats                  # show stats
 """
 import argparse
 import asyncio
@@ -34,20 +34,26 @@ async def cmd_run(args):
     from pilgrim.engine import run_all_feeds_consolidated, FeedRunner, PilgrimStore
     from pilgrim.config import get_config
 
+    config_path = getattr(args, "config", None)
     if args.feed:
-        cfg = get_config()
+        cfg = get_config(config_path)
         feed = cfg.get_feed(args.feed)
         if not feed:
-            print(f"Unknown feed: {args.feed}")
-            return
+            raise SystemExit(f"Unknown feed: {args.feed}")
         store = PilgrimStore()
-        runner = FeedRunner(feed, store)
-        result = await runner.run()
-        store.close()
-        print(f"\n🏁 {result.feed_id}: {len(result.items)} 新增, {result.duration_seconds:.1f}s")
+        try:
+            runner = FeedRunner(feed, store)
+            result = await runner.run()
+        finally:
+            store.close()
+        added = result.items_new if result.items_new is not None else "?"
+        print(f"\n🏁 {result.feed_id}: {added} 新增, {result.duration_seconds:.1f}s")
+        if result.errors:
+            raise SystemExit(1)
     else:
-        # 默认：跑所有 feed，只发一封合并邮件 + 生成一个带标签页的 HTML 文件
-        await run_all_feeds_consolidated()
+        # 按收件人合并投递，部分失败时通知调度程序。
+        if await run_all_feeds_consolidated(config_path) is False:
+            raise SystemExit(1)
 
 
 def cmd_serve(args):

@@ -51,8 +51,13 @@ class FeedDef:
         self.llm_api_base: str = data.get("llm", {}).get("api_base", "https://api.deepseek.com")
         self.llm_temperature: float = data.get("llm", {}).get("temperature", 0.8)
         self.llm_max_tokens: int = data.get("llm", {}).get("max_tokens", 4000)
-        self.push_email: bool = data.get("push", {}).get("email", False)
-        self.push_email_to: str = resolve_env(data.get("push", {}).get("email_to", ""))
+        push = data.get("push", {})
+        self.push_email: bool = push.get("email") is True
+        self._has_recipient = "email_to" in push
+        recipient = push.get("email_to")
+        self.push_email_to = resolve_env(recipient).strip() if isinstance(recipient, str) else ""
+        if isinstance(recipient, str) and any(not os.getenv(v) for v in _ENV_RE.findall(recipient)):
+            self.push_email_to = ""
         # standalone=True：不并入合并邮件，自己单独发一封（用于申论时政素材等独立频道）
         self.push_standalone: bool = data.get("push", {}).get("standalone", False)
         self.prompt_template: str = data.get("prompt_template", "")
@@ -64,6 +69,15 @@ class FeedDef:
         self.lang: str = data.get("lang", "zh")
         # Custom fetcher module (e.g. "abstract_culture.fetcher" for existing code)
         self.legacy_fetcher: str = data.get("legacy_fetcher", "")
+
+
+    def email_recipient(self) -> str:
+        """Never redirect a missing explicit address to a different inbox."""
+        if not self.push_email:
+            return ""
+        if self._has_recipient:
+            return self.push_email_to
+        return os.getenv("EMAIL_TO", "").strip()
 
 
 class PilgrimConfig:
@@ -97,6 +111,7 @@ _config: Optional[PilgrimConfig] = None
 
 def get_config(path: str = None) -> PilgrimConfig:
     global _config
-    if _config is None:
-        _config = PilgrimConfig(path)
+    requested = str(DEFAULT_CONFIG_PATH if path is None else path)
+    if _config is None or _config.path != requested:
+        _config = PilgrimConfig(requested)
     return _config

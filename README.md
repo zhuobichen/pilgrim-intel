@@ -91,9 +91,17 @@ Windows Task Scheduler: `PilgrimIntelDaily` → 每天 23:00 执行 `scripts/dai
 | guangxi | 5 | 广西区考申论素材（`standalone`：单独一封邮件） |
 | tiku | 2 | 每日一练：机构发的行测/时政题，**答案用 `<details>` 折叠** |
 
+### 合并日报的收件范围
+
+本地 HTML 和 Markdown 包含所有非独立频道。仅 `push.email: true` 的频道参与邮件投递，同一收件地址合并成一封，正文和附件按收件人独立生成。省略 `email_to` 时使用 `EMAIL_TO`。显式设置空值或引用未设置的地址变量时跳过该频道投递。迁移前请逐个检查收件地址。
+
+### 调度与失败处理
+
+`run.py` 在独立频道投递失败、合并投递只成功一部分、频道运行抛出异常或本地报表保存失败时返回非零。一个收件人的渲染失败不会阻止其他收件人。缺失地址仍按上面的约定跳过投递，不计作 SMTP 失败。运行记录反映单频道处理，合并投递另看批次输出及退出码。SMTP 接受不代表已进收件箱，部分失败时不要盲目重跑整批，避免重复投递。
+
 ### shenlun 独立频道说明
 
-`feeds.yaml` 里 `push: {standalone: true}` 的 feed 不并入合并邮件：它照常抓取并写入
+`feeds.yaml` 里 `push: {email: true, standalone: true}` 的 feed 不并入合并邮件：它照常抓取并写入
 同一个 SQLite 库（可用 `run.py search` 与 MCP 检索），但自己单独发一封邮件。
 
 - **信源 37 个**：央媒（人民日报/新华网/央视/求是/光明/经济日报/中国青年报/中国日报）、

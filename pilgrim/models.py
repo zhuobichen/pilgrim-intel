@@ -39,6 +39,8 @@ class DigestResult:
     ai_report: str
     errors: List[str] = field(default_factory=list)
     duration_seconds: float = 0
+    digest_items: Optional[List[ContentItem]] = None
+    items_new: Optional[int] = None
 
 
 @dataclass
