@@ -146,18 +146,56 @@ class PilgrimStore:
         先用 FTS5；但 unicode61 分词器把连续的汉字当作**一个词元**，
         搜「乡村」匹配不到标题里的「和美乡村」（实测 FTS 命中 0，LIKE 命中 1）。
         因此 FTS 无结果时回退到 LIKE 子串匹配——个人库数据量小，全表扫描无压力。
+
+        两条路径的口径都是「字面/分词匹配」，不接受任何 FTS 查询语法：
+        用户输入只按空白切成词元（见 ``_fts_match_query``），裸 ``OR``/``NEAR``/
+        ``*`` 不再扩大结果集。空查询（或纯空白）没有可匹配的词元，直接返回空列表；
+        只有符号而没有词元的查询（如 ``***``）不交给 FTS，按 LIKE 字面子串匹配。
+        ``feed_id`` / ``since_days`` 的过滤语义未改动。
         """
+        if not (query or "").strip():
+            return []
         rows = self._search_fts(query, limit, feed_id, since_days)
         if not rows:
             rows = self._search_like(query, limit, feed_id, since_days)
         return rows
+
+    @staticmethod
+    def _fts_match_query(query: str) -> str:
+        """把用户输入转成只含**字面词元**的 FTS5 查询（不含任何裸算符）。
+
+        背景：FTS5 把裸 ``OR`` / ``NEAR(...)`` / ``*`` / ``列:`` 当查询语法解析。
+        实测 ``search("Other OR AI")`` 会返回 Other、AI News 等（布尔或生效），
+        ``search("AI*")`` 变成前缀查询——而 LIKE 回退路径是字面子串匹配，
+        两条路径语义不一致，用户输入因此可以**扩大**结果集。这里统一口径：
+
+        1. 按空白切词；
+        2. 每个词整体加双引号，内部 ``"`` 用 ``""`` 转义 → 只能当字面串/短语匹配；
+        3. 词与词之间用显式 ``AND``。
+
+        选 AND 而不是 OR：OR 会让词与词互相补集、结果集变大，与 LIKE 的
+        「整串都得命中」方向相反；AND 与之一致（每个词都必须出现）。
+        ``*`` 一律剔除：引号内的 ``*`` 虽不是前缀算符（实测 ``"Art*"`` 不匹配
+        Artificial），但同一个词去掉后行为不变，剔掉能保证产物里没有裸 ``*``。
+        纯标点的词不产生词元，直接丢弃；全部丢弃时返回空串（调用方跳过 FTS）。
+        """
+        parts = []
+        for raw in query.split():
+            token = raw.replace("*", "")
+            if not token.replace('"', "").strip():
+                continue  # 纯引号/纯符号，不构成词元
+            parts.append('"' + token.replace('"', '""') + '"')
+        return " AND ".join(parts)
 
     def _search_fts(self, query, limit, feed_id, since_days) -> List[Dict]:
         params = []
         sql = """SELECT c.title, c.url, c.source, c.feed_id, c.summary, c.fetched_at
                  FROM content_fts fts JOIN content c ON fts.rowid = c.id
                  WHERE content_fts MATCH ?"""
-        params.append(query)
+        match_expr = self._fts_match_query(query)
+        if not match_expr:
+            return []  # 没有可用词元：不构造 MATCH，交给 LIKE 兜底
+        params.append(match_expr)
         if feed_id:
             sql += " AND c.feed_id = ?"
             params.append(feed_id)

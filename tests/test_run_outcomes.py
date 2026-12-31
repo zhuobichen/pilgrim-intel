@@ -116,6 +116,41 @@ def test_repeat_run_counts_only_new_rows(storage):
     assert not second.errors
 
 
+def test_cancelled_run_still_records_end_time(storage):
+    """取消（CancelledError 是 BaseException，旧代码的 except Exception 抓不到）
+    也必须落库结束时间，并把「被中断」记进 errors，且取消不能被吞掉。"""
+    runner = engine.FeedRunner(feed(), storage)
+    fetching = asyncio.Event()
+
+    async def slow_fetch():
+        fetching.set()
+        await asyncio.sleep(30)   # 停在这里被取消，模拟 fetch 等待中 Ctrl+C
+
+    async def scenario():
+        runner.fetch_all_sources = slow_fetch
+        task = asyncio.create_task(runner.run())
+        await fetching.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    completed, error = storage.conn.execute("SELECT completed_at, errors FROM feed_runs").fetchone()
+    assert completed, "取消也必须写完成时间"
+    assert error and "interrupt" in error.lower()
+
+
+def test_keyboard_interrupt_marks_run_interrupted(storage):
+    """Ctrl+C（KeyboardInterrupt，同样是 BaseException）要继续抛出，但记录要收尾。"""
+    runner = engine.FeedRunner(feed(), storage)
+    runner.fetch_all_sources = AsyncMock(side_effect=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(runner.run())
+    completed, error = storage.conn.execute("SELECT completed_at, errors FROM feed_runs").fetchone()
+    assert completed, "中断也必须写完成时间"
+    assert error and "interrupt" in error.lower()
+
+
 def test_complete_delivery_returns_success(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["run.py"])
     feeds = [feed(n, email=True, email_to="shared@example.invalid") for n in ("a", "b")]

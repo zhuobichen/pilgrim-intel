@@ -1206,16 +1206,29 @@ class FeedRunner:
                 subject = f"{self.feed.name} {datetime.now().strftime('%Y-%m-%d')}"
                 if self.push_email(subject, html) is False:
                     errors.append("SMTP delivery failed")
-        except Exception as exc:
-            self.store.finish_run(run_id, len(all_items), stored, ai_report, errors=type(exc).__name__,
-                                  duration=time.time() - start)
+        except asyncio.CancelledError:
+            # 取消不是 Exception（3.8+ 起 CancelledError 继承 BaseException），
+            # 旧代码只在 except Exception 里收尾：取消/中断时 feed_runs.completed_at
+            # 永远是 NULL、errors 为空，历史里留下一条「还在跑」的幽灵记录。
+            # 先记一条可读说明（复用现有 errors 字段，不新增列），再把取消原样抛出。
+            errors.append("Run interrupted by cancellation")
             raise
+        except Exception as exc:
+            errors.append(type(exc).__name__)
+            raise
+        except BaseException:
+            # KeyboardInterrupt（Ctrl+C）/ SystemExit：同样要留下结束时间与「被中断」，
+            # 然后继续向上抛——收尾不等于吞掉中断。
+            errors.append("Run interrupted by keyboard interrupt or exit")
+            raise
+        finally:
+            # 正常结束、失败、取消三条路都在这里落库：结束时间 + 已发生的错误。
+            duration = time.time() - start
+            self.store.finish_run(run_id, len(all_items), stored, ai_report,
+                                  errors=";".join(errors) if errors else "",
+                                  duration=duration)
 
-        # 6. Done
-        duration = time.time() - start
-        self.store.finish_run(run_id, len(all_items), stored, ai_report,
-                              errors=";".join(errors) if errors else "",
-                              duration=duration)
+        # 6. Done（只有正常结束才会走到这里；失败/取消已在上面重新抛出）
         self.log(f"DONE ({duration:.1f}s)")
         return DigestResult(feed_id=self.feed.id, items=all_items, ai_report=ai_report,
                             errors=errors, duration_seconds=duration, digest_items=digest_target, items_new=stored)
@@ -2335,19 +2348,6 @@ def _send_recipient_digest(to_addr, feed_results):
 
 
 # --- Batch Runner ---
-
-async def run_all_feeds(config_path: str = None):
-    cfg = get_config(config_path)
-    store = PilgrimStore()
-    for feed in cfg.enabled_feeds():
-        runner = FeedRunner(feed, store)
-        try:
-            await runner.run()
-        except Exception as e:
-            print(f"ERROR {feed.id}: {e}")
-    store.close()
-    _safe_print("All feeds done.")
-
 
 async def run_all_feeds_consolidated(config_path: str = None):
     """运行所有 feed（抓取 + AI 摘要），按收件人分别发送合并邮件，
