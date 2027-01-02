@@ -5,7 +5,7 @@
 ## 🏗️ 架构
 
 ```
-feeds.yaml (5 个 feed 配置；其中 shenlun 为独立邮件频道)
+feeds.yaml (4 个合并频道和 3 个默认关闭的独立频道)
     │
     ▼
 run.py  ──►  pilgrim/engine.py  ──►  pilgrim/storage.py (SQLite + FTS5)
@@ -15,11 +15,19 @@ run.py  ──►  pilgrim/engine.py  ──►  pilgrim/storage.py (SQLite + FT
                                         (MCP + HTTP 反馈)
 ```
 
+## 阅读版与离线样刊
+
+安装依赖后执行 `python examples/preview.py`，打开 `reports/example/index.html`。这份样刊是 2024 年度回望，使用 12 篇公开资料，不读个人数据库、不调用模型、不发邮件。同目录下有邮件预览和 Markdown。
+
+合并日报和附件沿用 `build_warm_editorial_html`，版面在 `pilgrim/reader.py` 与 `pilgrim/reader_assets/`。每期都是独立 HTML，可以离线阅读。桌面导读和手机频道名都能跳到正文，右上角可放大字号或切换夜间模式。各频道底部列出本次候选素材。
+
+四个默认频道的 `{{READING_RULES}}` 注入选稿与出处规则。RSS 和 Atom 使用已有简介，默认取材上限为 60,000 字符，可用 `enrich.context_chars` 调整。引用编号按本次送入模型的顺序绑定，编号无效时提示核对。编号存在只能表明找到了对应条目，引用前仍需核对原文。配置与示例见 [阅读版说明](examples/README.md)。
+
 ## 📦 快速开始
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env  # 填入 DEEPSEEK_API_KEY + 邮箱配置
+cp .env.example .env  # 默认四个频道使用 DASHSCOPE_API_KEY，另按需配置邮箱
 
 # 运行所有 feed
 python run.py
@@ -85,11 +93,11 @@ Windows Task Scheduler: `PilgrimIntelDaily` → 每天 23:00 执行 `scripts/dai
 |------|--------|------|
 | abstract-culture | 7 | 热点文化分析日报 |
 | trendradar | 10 | 新闻简报 |
-| gamehub | 15 | 游戏资讯日报 |
-| horizon | 18 | 科技新闻双语日报 |
+| gamehub | 16 | 游戏资讯日报 |
+| horizon | 18 | 中文科技日报 |
 | shenlun | 37 | 考公申论时政素材，全国向（`standalone`：单独一封邮件） |
 | guangxi | 5 | 广西区考申论素材（`standalone`：单独一封邮件） |
-| tiku | 2 | 每日一练：机构发的行测/时政题，**答案用 `<details>` 折叠** |
+| tiku | 6 | 每日一练：机构发的行测/时政题，**答案用 `<details>` 折叠** |
 
 ### 合并日报的收件范围
 

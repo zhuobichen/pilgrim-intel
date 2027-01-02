@@ -18,6 +18,7 @@ try:
 except ImportError:
     OpenAI = None
 
+from . import reader
 from .config import FeedDef, get_config
 from .models import ContentItem, DigestResult
 from .storage import PilgrimStore
@@ -202,6 +203,7 @@ class FeedRunner:
                 if r.status_code != 200:
                     return items
                 root = ET.fromstring(r.text)
+                with_excerpt = "{{READING_RULES}}" in self.feed.prompt_template
                 for el in root.iter("item"):
                     t = el.findtext("title", "").strip()
                     lnk_el = el.find("link")
@@ -210,7 +212,9 @@ class FeedRunner:
                         link = lnk_el.get("href", "")
                     pub = el.findtext("pubDate") or el.findtext("published") or ""
                     if t and len(t) > 3:
+                        summary = reader.excerpt(el.findtext("description") or "", t) if with_excerpt else ""
                         items.append(ContentItem(title=t, url=link, source=src.name,
+                                                 summary=summary,
                                                  feed_id=self.feed.id,
                                                  published_at=(pub.strip() or None)))
                 # Atom
@@ -222,7 +226,9 @@ class FeedRunner:
                     pub = (entry.findtext(f"{{{atom_ns}}}published")
                            or entry.findtext(f"{{{atom_ns}}}updated") or "")
                     if t and len(t) > 3:
+                        summary = reader.excerpt(entry.findtext(f"{{{atom_ns}}}summary") or "", t) if with_excerpt else ""
                         items.append(ContentItem(title=t, url=href, source=src.name,
+                                                 summary=summary,
                                                  feed_id=self.feed.id,
                                                  published_at=(pub.strip() or None)))
         except Exception as e:
@@ -1076,12 +1082,17 @@ class FeedRunner:
         # 按字符预算取材（而不是固定条数），防止素材撑爆上下文。
         # 实测：14.2 万字符 = 82k tokens 可正常调用（deepseek-chat 上限远高于此，
         # 早期 64K 的说法已过时，别按记忆写死）。取 30 万字符 ≈ 17 万 tokens 作上限。
-        budget = int((self.feed.enrich or {}).get("context_chars", 300000))
+        editorial = "{{READING_RULES}}" in self.feed.prompt_template
+        # RSS 摘要会扩大输入，阅读版另设默认上限，仍以频道显式配置为准。
+        budget = int((self.feed.enrich or {}).get("context_chars", 60000 if editorial else 300000))
+        selected = []
         used = 0
         for i, item in enumerate(_balance_by_source(items, 300), 1):
             tag = "  【广西】" if _is_guangxi(item) else ""
             block = [f"{i}. [{item.source}] {item.title}{tag}",
                      f"   链接: {item.url}"]
+            if editorial and item.published_at:
+                block.append(f"   信源标注时间: {item.published_at}")
             d = item.extra or {}
             meta = " | ".join(x for x in (
                 d.get("issuer"), d.get("doc_no"), d.get("pubdate"), d.get("topic")) if x)
@@ -1090,7 +1101,8 @@ class FeedRunner:
                 block.append(f"   文件信息: {meta}")
             if item.summary:
                 # item.summary 在开启正文增强时存放的是正文摘录
-                block.append(f"   正文摘录: {item.summary[:600]}")
+                field = "信源摘要或摘录" if editorial else "正文摘录"
+                block.append(f"   {field}: {item.summary[:600]}")
             else:
                 block.append("   （仅有标题，无正文）")
             blen = sum(len(x) + 1 for x in block)
@@ -1098,10 +1110,14 @@ class FeedRunner:
                 break
             used += blen
             context_lines.extend(block)
+            selected.append(item)
 
-        prompt = self.feed.prompt_template.replace("{{CONTEXT}}", "\n".join(context_lines))
+        if editorial and not selected:
+            return self._fallback_digest(items)
+        prompt = self.feed.prompt_template.replace("{{READING_RULES}}", reader.RULES)
         prompt = prompt.replace("{{DATE}}", datetime.now().strftime('%Y-%m-%d'))
-        prompt = prompt.replace("{{COUNT}}", str(len(items)))
+        prompt = prompt.replace("{{COUNT}}", str(len(selected)))
+        prompt = prompt.replace("{{CONTEXT}}", "\n".join(context_lines))
 
         try:
             resp = self.ai.chat.completions.create(
@@ -1110,7 +1126,8 @@ class FeedRunner:
                 temperature=self.feed.llm_temperature,
                 max_tokens=self.feed.llm_max_tokens
             )
-            return resp.choices[0].message.content or ""
+            report = resp.choices[0].message.content or ""
+            return reader.bind_sources(report, selected) if editorial else report
         except Exception as e:
             self.log(f"AI failed: {e}")
             return self._fallback_digest(items)
@@ -1185,11 +1202,11 @@ class FeedRunner:
             if self.ai and self.feed.prompt_template:
                 self.log("AI digest generating...")
                 ai_report = self.generate_digest(digest_target)
-                ai_report = _fix_digest_date(ai_report)
-                ai_report = _split_inline_fields(ai_report)   # 兜底：拆开挤在一行的字段
-                # 模型爱把一条新闻拆成「核心事件：…」「关键背景：…」，日报读起来像表格。
-                # 这里压成一段连贯的话（前端不再显示分点标签）。
-                ai_report = _flatten_labelled_paragraphs(ai_report)
+                # 新版从新闻标题起笔，标题里的历史日期和数字属于新闻事实。
+                if "{{READING_RULES}}" not in self.feed.prompt_template:
+                    ai_report = _fix_digest_date(ai_report)
+                    ai_report = _split_inline_fields(ai_report)
+                    ai_report = _flatten_labelled_paragraphs(ai_report)
                 # 机器核对（文号/数字找不到出处）不再写进正文，只记日志备查
                 checked = _verify_digest(ai_report, digest_target)
                 if checked != ai_report:
@@ -1331,17 +1348,30 @@ def _inline_md(text: str) -> str:
     可以安全地拼标签。
     """
     import re as _re
-    text = _re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
-    text = _re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
-    # 单个星号是斜体：粗体已经先被替换掉，剩下的 *xxx* 就是斜体
-    text = _re.sub(r"\*([^*\n]+?)\*", r"<em>\1</em>", text)
-    # 高亮：==文字== → <mark>，用于关键数字 / 结论句
-    text = _re.sub(r"==([^=\n]+?)==", r'<mark class="hl">\1</mark>', text)
-    # 下划线：模型常直接写 <u>…</u>（已被转义），放行这一对标签
-    text = text.replace("&lt;u&gt;", "<u>").replace("&lt;/u&gt;", "</u>")
-    # Markdown 链接
-    text = _re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", r'<a href="\2">\1</a>', text)
-    return text
+    from html import escape, unescape
+
+    def inline(text):
+        text = _re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
+        text = _re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
+        # 单个星号是斜体：粗体已经先被替换掉，剩下的 *xxx* 就是斜体
+        text = _re.sub(r"\*([^*\n]+?)\*", r"<em>\1</em>", text)
+        # 高亮：==文字== → <mark>，用于关键数字 / 结论句
+        text = _re.sub(r"==([^=\n]+?)==", r'<mark class="hl">\1</mark>', text)
+        # 下划线：模型常直接写 <u>…</u>（已被转义），放行这一对标签
+        text = text.replace("&lt;u&gt;", "<u>").replace("&lt;/u&gt;", "</u>")
+        return text
+
+    # 先分离链接，避免高亮或斜体语法改动 URL 中的查询参数。
+    parts, start = [], 0
+    for match in _re.finditer(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", text):
+        parts.append(inline(text[start:match.start()]))
+        url = reader.web_url(unescape(match[2]))
+        label = inline(match[1])
+        parts.append(f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">{label}</a>'
+                     if url else label)
+        start = match.end()
+    parts.append(inline(text[start:]))
+    return "".join(parts)
 
 
 _TBL_TH = ("border:1px solid #d8e0ea;background:#f1f5f9;padding:7px 10px;"
@@ -2009,200 +2039,14 @@ def _style_digest_for_email(html_text: str, accent: str) -> str:
     return h
 
 
-_WARM_CSS = """
-:root{
-  --paper:#F4EEE4; --paper-card:#FBF7F0; --ink:#1A1714; --ink-soft:#3A352E;
-  --ink-mute:#8A8175; --accent:#CC785C; --accent-soft:#D97757; --rule:#E2D8C8;
-  --serif:"Source Han Serif SC","Noto Serif CJK SC","Songti SC",SimSun,Georgia,serif;
-  --sans:"Inter",-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
-}
-*{box-sizing:border-box}
-body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);
-     -webkit-font-smoothing:antialiased;line-height:1.7}
-.masthead{max-width:1040px;margin:0 auto;padding:26px 32px 0}
-.topbar{display:flex;justify-content:space-between;align-items:baseline;
-        gap:16px;font-size:11.5px;letter-spacing:.16em;text-transform:uppercase;
-        color:var(--ink-mute);border-bottom:1px solid var(--rule);padding-bottom:12px}
-.topbar b{color:var(--accent);font-weight:600;letter-spacing:.16em}
-.hero{padding:44px 0 34px;border-bottom:1px solid var(--rule)}
-.hero h1{margin:0;font-family:var(--serif);font-size:54px;line-height:1.08;
-         font-weight:600;letter-spacing:-.01em}
-.hero h1 em{font-style:normal;color:var(--accent)}
-.hero .lede{margin:18px 0 0;max-width:640px;font-size:16px;color:var(--ink-soft);line-height:1.85}
-.hero .stats{margin:14px 0 0;font-size:12.5px;color:var(--ink-mute);letter-spacing:.04em}
-.hero .stats span{margin-right:18px}
-main{max-width:1040px;margin:0 auto;padding:0 32px 72px}
-.board{display:grid;grid-template-columns:212px minmax(0,1fr);gap:52px;
-       padding:46px 0;border-bottom:1px solid var(--rule)}
-.board:last-of-type{border-bottom:0}
-.side{position:relative}
-.num{font-family:var(--serif);font-size:58px;line-height:1;color:var(--accent);
-     font-weight:600;letter-spacing:-.02em}
-.board-title{font-family:var(--serif);font-size:23px;font-weight:600;margin:10px 0 0;line-height:1.35}
-.meta{margin-top:18px;font-size:12px;color:var(--ink-mute);line-height:2}
-.meta div{border-top:1px solid var(--rule);padding-top:7px;margin-top:7px;
-          display:flex;justify-content:space-between;gap:10px}
-.meta div:first-child{border-top:0;margin-top:0;padding-top:0}
-.meta span:last-child{color:var(--ink-soft);font-variant-numeric:tabular-nums}
-.digest{min-width:0}
-.digest h3{font-family:var(--sans);font-size:11.5px;font-weight:600;letter-spacing:.18em;
-           text-transform:uppercase;color:var(--accent);margin:0 0 6px}
-.digest h4{font-family:var(--serif);font-size:27px;font-weight:600;line-height:1.35;
-           color:var(--ink);margin:34px 0 14px;padding:0}
-.digest h4:first-child{margin-top:0}
-.digest h5{font-family:var(--serif);font-size:18.5px;font-weight:600;line-height:1.5;
-           color:var(--ink);margin:26px 0 8px}
-.digest h6{font-family:var(--sans);font-size:14px;font-weight:700;color:var(--ink-soft);
-           margin:20px 0 6px}
-.digest p{font-size:16.5px;line-height:1.92;color:var(--ink-soft);margin:14px 0}
-.digest ol,.digest ul{margin:16px 0;padding-left:26px;font-size:16.5px;line-height:1.92;color:var(--ink-soft)}
-.digest li{margin:0 0 20px}
-.digest li::marker{color:var(--accent);font-family:var(--serif);font-weight:600}
-.digest strong{color:var(--ink);font-weight:600}
-/* 高亮：不用荧光笔底色，改成纸面上的淡赭色下划带，和奶油纸底同族 */
-.digest mark.hl{background:linear-gradient(180deg,transparent 62%,#F0D2BE 62%);
-                color:#8C4A2F;padding:0 2px;font-weight:500}
-/* 下划线：细线贴字，比 text-decoration 在客户端更稳 */
-.digest u{text-decoration:none;border-bottom:1.5px solid #D9A183;padding-bottom:1px}
-.digest .lbl{display:inline-block;padding-top:7px;font-family:var(--sans);font-size:11.5px;
-             font-weight:600;letter-spacing:.12em;color:var(--accent);margin-right:4px}
-.digest em{font-style:italic;color:var(--ink-soft)}
-.digest code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;
-             background:#EFE7DA;padding:1px 6px;border-radius:4px;color:#8C4A2F}
-.digest blockquote{margin:22px 0;padding:4px 0 4px 22px;border-left:2px solid var(--accent);
-                   font-family:var(--serif);font-size:17px;font-style:italic;
-                   color:#8C4A2F;line-height:1.85}
-.digest hr{border:0;border-top:1px solid var(--rule);margin:34px 0}
-.digest table{width:100%;border-collapse:collapse;margin:18px 0;font-size:14.5px}
-.digest th,.digest td{border-bottom:1px solid var(--rule);padding:10px 12px;text-align:left;
-                      vertical-align:top}
-.digest th{font-family:var(--sans);font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;
-           color:var(--ink-mute);font-weight:600;border-bottom:1.5px solid var(--ink-mute)}
-.foot{max-width:1040px;margin:0 auto;padding:26px 32px 60px;border-top:1px solid var(--rule);
-      font-size:11.5px;color:var(--ink-mute);letter-spacing:.04em;display:flex;
-      justify-content:space-between;gap:20px;flex-wrap:wrap}
-@media(max-width:820px){
-  .masthead,main,.foot{padding-left:20px;padding-right:20px}
-  .hero h1{font-size:38px}
-  .board{grid-template-columns:1fr;gap:18px;padding:34px 0}
-  .num{font-size:42px}
-  .meta{display:none}
-  .digest h4{font-size:22px}
-  .digest p,.digest ol,.digest ul{font-size:16px}
-}
-"""
-
-_WARM_TEMPLATE = """<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pilgrim Intel · __DATE__</title>
-<style>__CSS__</style>
-</head><body>
-<div class="masthead">
-  <div class="topbar">
-    <span><b>Pilgrim Intel</b> · 每日简报</span>
-    <span>__DATE_CN__</span>
-    <span>No.__ISSUE__</span>
-  </div>
-  <div class="hero">
-    <h1>Pilgrim <em>Intel</em></h1>
-    <p class="lede">今日从 __N_SOURCES__ 个信源抓取 __TOTAL__ 条，经 AI 摘要整理为 __N_BOARDS__ 个板块。以下为全文。</p>
-    <div class="stats"><span>__TOTAL__ 条收录</span><span>__N_BOARDS__ 个板块</span><span>生成于 __TIME__</span></div>
-  </div>
-</div>
-<main>
-__BODY__
-</main>
-<div class="foot">
-  <span>Pilgrim Intel · 自动聚合自公开信源</span>
-  <span>内容由 AI 摘要 · 仅供个人参阅</span>
-</div>
-</body></html>"""
+def _reader_sections(feed_results):
+    return [reader.Section(feed.name, items, _strip_verify_notice(report) or "")
+            for feed, items, report in feed_results]
 
 
-def _auto_mark_numbers(html_text: str, max_per_block: int = 2) -> str:
-    """给没有人工标记的段落自动加高亮：把关键数字（百分比 / 金额 / 规模）标出来。
-
-    模型不一定听话（同一天跑两次，可能一个板块全标、另一个一处不标），
-    所以加这层兜底：每段最多标 2 处，已有 <mark> 的段落跳过，避免叠着标。
-    只认「带单位的数字」，年份、版本号、纯序号不动。
-    """
-    import re as _re
-    if not html_text:
-        return html_text
-    num = _re.compile(r'\d+(?:\.\d+)?\s*(?:%|％|万亿|亿|万元?|美元|吨|万人|倍)')
-    block = _re.compile(r'(<(p|li)\b[^>]*>)(.*?)(</\2>)', _re.S)
-
-    def repl(m):
-        open_tag, tag, inner, close_tag = m.group(1), m.group(2), m.group(3), m.group(4)
-        if '<mark' in inner:
-            return m.group(0)
-        seen = [0]
-
-        def sub(mm):
-            if seen[0] >= max_per_block:
-                return mm.group(0)
-            seen[0] += 1
-            return f'<mark class="hl">{mm.group(0)}</mark>'
-
-        return open_tag + num.sub(sub, inner) + close_tag
-
-    return block.sub(repl, html_text)
-
-
-def build_warm_editorial_html(feed_results) -> str:
-    """暖色出版物版式（Anthropic / Penguin 式）的独立 HTML。
-
-    专供浏览器打开／作为邮件附件：奶油纸底 + 赤陶橙 + 衬线标题，
-    书籍式单栏阅读流，左侧板块编号栏在窄屏折叠。
-    """
-    now = datetime.now()
-    total = sum(len(items) for _, items, _ in feed_results)
-    sources = set()
-    for _, items, _ in feed_results:
-        sources.update(getattr(i, 'source', '') for i in items)
-
-    boards = []
-    for idx, (feed, items, ai_report) in enumerate(feed_results, 1):
-        meta = _FEED_TAB_META.get(feed.id, _DEFAULT_TAB_META)
-        from collections import Counter
-        src_rows = ''.join(
-            f'<div><span>{_escape_html(s)}</span><span>{c}</span></div>'
-            for s, c in Counter(getattr(i, 'source', '') for i in items).most_common(6))
-        digest = _markdown_to_html(_strip_verify_notice(ai_report)) or \
-            '<p style="color:#8A8175">今日无摘要</p>'
-        # 「核心事件:」「关键背景:」这类前缀统一标成小号橙色标签，
-        # 和正文拉开层次——暖色版只有一个 accent 色，靠字号/字距区分，不铺彩色。
-        for label in _LABEL_COLORS:
-            digest = digest.replace(f'<strong>{label}</strong>', label)
-            digest = digest.replace(f'<em>{label}</em>', label)
-        for label in _LABEL_COLORS:
-            for sep in ('：', ':', '∶'):
-                digest = digest.replace(f'<br>{label}{sep}',
-                                        f'<br><span class="lbl">{label}</span>{sep}')
-                digest = digest.replace(f'>{label}{sep}',
-                                        f'><span class="lbl">{label}</span>{sep}')
-        digest = _auto_mark_numbers(digest)
-        boards.append(f"""
-<section class="board">
-  <div class="side">
-    <div class="num">{idx:02d}</div>
-    <h2 class="board-title">{meta['icon']} {_escape_html(feed.name)}</h2>
-    <div class="meta">{src_rows}</div>
-  </div>
-  <div class="digest">{digest}</div>
-</section>""")
-
-    return (_WARM_TEMPLATE
-            .replace('__CSS__', _WARM_CSS)
-            .replace('__BODY__', "\n".join(boards))
-            .replace('__DATE__', f'{now:%Y-%m-%d}')
-            .replace('__DATE_CN__', f'{now:%Y-%m-%d} {_WEEKDAY_CN[now.weekday()]}')
-            .replace('__ISSUE__', f'{now:%d%m}')
-            .replace('__TOTAL__', str(total))
-            .replace('__N_BOARDS__', str(len(feed_results)))
-            .replace('__N_SOURCES__', str(len(sources)))
-            .replace('__TIME__', f'{now:%H:%M}'))
+def build_warm_editorial_html(feed_results, *, sample="") -> str:
+    """本地报告和合并邮件附件共用的离线阅读版。"""
+    return reader.page(_reader_sections(feed_results), _markdown_to_html, sample=sample)
 
 
 def _build_email_body(feed_results) -> str:
@@ -2268,41 +2112,9 @@ def _build_email_body(feed_results) -> str:
 </div></body></html>"""
 
 
-def _build_mail_note(feed_results) -> str:
-    """邮件正文：只做导览 + 指向附件，正式排版全在附件 HTML 里。
-
-    邮件客户端对 CSS 支持有限，正文再讲究也会被剥掉，所以正文保持朴素，
-    把版式交给浏览器（附件双击即开）。
-    """
-    now = datetime.now()
-    total = sum(len(items) for _, items, _ in feed_results)
-    rows = ''.join(
-        f'<tr><td style="padding:9px 0;border-bottom:1px solid #E2D8C8;font-size:14px;color:#3A352E">'
-        f'{_FEED_TAB_META.get(f.id, _DEFAULT_TAB_META)["icon"]} {_escape_html(f.name)}</td>'
-        f'<td style="padding:9px 0;border-bottom:1px solid #E2D8C8;font-size:13px;'
-        f'color:#8A8175;text-align:right">{len(items)} 条</td></tr>'
-        for f, items, _ in feed_results)
-    return f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
-<body style="margin:0;background:#F4EEE4;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif">
-<div style="max-width:600px;margin:0 auto;padding:32px 26px 40px;color:#1A1714">
-  <div style="font-size:11px;letter-spacing:.18em;color:#CC785C;font-weight:600">PILGRIM INTEL · 每日简报</div>
-  <div style="font-family:Georgia,'Songti SC',serif;font-size:30px;font-weight:600;margin:10px 0 4px">
-    {now:%Y-%m-%d} <span style="color:#8A8175;font-size:20px">{_WEEKDAY_CN[now.weekday()]}</span>
-  </div>
-  <div style="font-size:13px;color:#8A8175;margin-bottom:20px">
-    今日收录 {total} 条，分 {len(feed_results)} 个板块
-  </div>
-  <table style="width:100%;border-collapse:collapse;border-top:1px solid #E2D8C8">{rows}</table>
-  <div style="margin-top:24px;padding:16px 18px;background:#FBF7F0;border-left:2px solid #CC785C;
-              font-size:13.5px;line-height:1.9;color:#3A352E">
-    完整排版见附件 <b>Pilgrim-Intel-{now:%Y-%m-%d}.html</b><br>
-    下载后用浏览器打开，字体、留白、编号都是按出版物排的（邮件客户端会吃掉大半样式，所以正文从简）。
-  </div>
-  <div style="margin-top:26px;font-size:11.5px;color:#8A8175;letter-spacing:.04em">
-    Pilgrim Intel · 自动聚合自公开信源 · 内容由 AI 摘要
-  </div>
-</div></body></html>"""
+def _build_mail_note(feed_results, *, sample="") -> str:
+    """按本封邮件的收件范围生成各栏标题与导语。"""
+    return reader.note(_reader_sections(feed_results), sample=sample)
 
 
 def send_consolidated_email(feed_results, store_logger=None):
@@ -2351,12 +2163,12 @@ def _send_recipient_digest(to_addr, feed_results):
 
 async def run_all_feeds_consolidated(config_path: str = None):
     """运行所有 feed（抓取 + AI 摘要），按收件人分别发送合并邮件，
-    并保存一份带标签页切换的 HTML 文件。
+    并保存一份带导读的 HTML 文件。
 
     流程：
         1. 逐个 feed 跑 fetch → dedup → store → AI digest（跳过单 feed 邮件）
         2. 收集所有 (feed, items, ai_report)
-        3. 构建带标签页的合并 HTML
+        3. 构建带导读的合并 HTML
         4. 保存本地 HTML 文件，再按投递设置分别渲染邮件
 
     例外：配置了 push.standalone 的 feed（如申论时政素材）不走合并——
